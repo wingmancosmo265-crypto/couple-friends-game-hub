@@ -42,6 +42,41 @@ service cloud.firestore {
         && (g == 'hub' || g == 'quiz' || g == 'tictactoe' || g == 'wyr' || g == 'tod' || g == 'twotruths');
     }
 
+    function isValidHubCategory(c) {
+      return c is string && (c == 'couples' || c == 'friends' || c == 'everyone' || c == 'special');
+    }
+
+    function isValidHubGameId(g) {
+      return g is string && g in [
+        'mind_sync',
+        'decode_my_mind',
+        'choose_our_fate',
+        'draw_our_memory',
+        'complete_my_sentence',
+        'relationship_detective',
+        'whos_most_likely',
+        'bluff_master',
+        'silent_chaos',
+        'friend_memory_test',
+        'chaos_wheel',
+        'secret_identity',
+        'emoji_decode',
+        'never_have_i_ever',
+        'rapid_fire',
+        'hub_two_truths',
+        'prediction_game',
+        'word_association',
+        'memory_match',
+        'story_builder',
+        'hot_takes',
+        'photo_challenge',
+        'dare_roulette',
+        'who_said_that',
+        'time_capsule',
+        'the_impostor'
+      ];
+    }
+
     function isBoundedIdList(listVal, maxLen) {
       return listVal is list
         && listVal.size() >= 1
@@ -61,6 +96,41 @@ service cloud.firestore {
         && listVal[0].id is string && listVal[0].id.size() >= 1 && listVal[0].id.size() <= 64
         && listVal[0].name is string && listVal[0].name.size() >= 1 && listVal[0].name.size() <= 30
         && listVal[0].avatar is string && listVal[0].avatar.size() >= 1 && listVal[0].avatar.size() <= 12;
+    }
+
+    function isBoundedHubPlayerList(listVal, maxLen) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= maxLen
+        && listVal[0] is map
+        && listVal[0].keys().hasAll(['id', 'profileId', 'name', 'avatar', 'score', 'isHost', 'status', 'lastSeenAt', 'joinedAt'])
+        && listVal[0].keys().hasOnly(['id', 'profileId', 'name', 'avatar', 'score', 'isHost', 'status', 'lastSeenAt', 'joinedAt'])
+        && listVal[0].id is string && listVal[0].id.size() >= 1 && listVal[0].id.size() <= 64
+        && listVal[0].profileId is string && listVal[0].profileId.size() >= 1 && listVal[0].profileId.size() <= 64
+        && listVal[0].name is string && listVal[0].name.size() >= 1 && listVal[0].name.size() <= 30
+        && listVal[0].avatar is string && listVal[0].avatar.size() >= 1 && listVal[0].avatar.size() <= 12
+        && listVal[0].score is int && listVal[0].score >= 0 && listVal[0].score <= 100000
+        && listVal[0].isHost is bool
+        && listVal[0].status is string && (listVal[0].status == 'online' || listVal[0].status == 'away' || listVal[0].status == 'disconnected');
+    }
+
+    function isBoundedHubHistoryEntries(listVal) {
+      return listVal is list
+        && listVal.size() <= 30
+        && (
+          listVal.size() == 0
+          || (
+            listVal[0] is map
+            && listVal[0].keys().hasAll(['id', 'gameId', 'gameTitle', 'category', 'playMode', 'playerCount', 'winnerName', 'myScore', 'topScore', 'completedAt'])
+            && listVal[0].keys().hasOnly(['id', 'gameId', 'gameTitle', 'category', 'playMode', 'playerCount', 'winnerName', 'myScore', 'topScore', 'completedAt'])
+            && listVal[0].id is string && listVal[0].id.size() >= 1 && listVal[0].id.size() <= 64
+            && isValidHubGameId(listVal[0].gameId)
+            && listVal[0].gameTitle is string && listVal[0].gameTitle.size() >= 1 && listVal[0].gameTitle.size() <= 60
+            && isValidHubCategory(listVal[0].category)
+            && listVal[0].playMode is string && (listVal[0].playMode == 'online' || listVal[0].playMode == 'passplay')
+            && listVal[0].winnerName is string && listVal[0].winnerName.size() >= 1 && listVal[0].winnerName.size() <= 40
+          )
+        );
     }
 
     function isValidAchievementList(listVal) {
@@ -250,6 +320,84 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidHubGameRoom(data, roomCode) {
+      let maxMembers = data.category == 'couples' ? 2 : 8;
+      return data.keys().hasAll([
+          'roomCode',
+          'hostId',
+          'gameId',
+          'category',
+          'status',
+          'memberIds',
+          'players',
+          'round',
+          'turnPlayerId',
+          'payload',
+          'rematchCount',
+          'clientUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostId',
+          'gameId',
+          'category',
+          'status',
+          'memberIds',
+          'players',
+          'round',
+          'turnPlayerId',
+          'payload',
+          'rematchCount',
+          'clientUpdatedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.hostId is string && isValidProfileId(data.hostId)
+        && isValidHubGameId(data.gameId)
+        && isValidHubCategory(data.category)
+        && data.status is string && (data.status == 'lobby' || data.status == 'playing' || data.status == 'results' || data.status == 'closed')
+        && isBoundedIdList(data.memberIds, maxMembers)
+        && isBoundedHubPlayerList(data.players, maxMembers)
+        && isNonNegStat(data.round, 500)
+        && data.turnPlayerId is string && data.turnPlayerId.size() <= 64
+        && data.payload is map
+        && isNonNegStat(data.rematchCount, 500)
+        && data.clientUpdatedAt is int && data.clientUpdatedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHubGameHistory(data, profileId) {
+      return data.keys().hasAll([
+          'profileId',
+          'totalMatches',
+          'totalWins',
+          'totalPoints',
+          'entries',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'profileId',
+          'totalMatches',
+          'totalWins',
+          'totalPoints',
+          'entries',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.profileId is string && data.profileId == profileId && isValidProfileId(data.profileId)
+        && isNonNegStat(data.totalMatches, 100000)
+        && isNonNegStat(data.totalWins, 100000)
+        && isNonNegStat(data.totalPoints, 10000000)
+        && isBoundedHubHistoryEntries(data.entries)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function areStatsMonotonic(inc, ex) {
       return inc.gamesPlayed >= ex.gamesPlayed
         && inc.totalScore >= ex.totalScore
@@ -379,6 +527,88 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if false;
       }
+    }
+
+    // ==================== COLLECTION: /hubRooms/{roomCode} ====================
+    // Isolated online multiplayer rooms for the 26 Gaming Hub games.
+    match /hubRooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isValidRoomCode(roomCode)
+        && isValidHubGameRoom(incoming(), roomCode)
+        && incoming().status == 'lobby'
+        && incoming().memberIds.size() == 1
+        && incoming().memberIds[0] == incoming().hostId
+        && incoming().rematchCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidRoomCode(roomCode)
+        && isValidHubGameRoom(incoming(), roomCode)
+        && existing().status != 'closed'
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostId == existing().hostId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Close room (terminal state)
+          (
+            incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Action 2: Join, presence update, game launch, live gameplay sync, or rematch
+          (
+            incoming().status != 'closed'
+            && incoming().rematchCount >= existing().rematchCount
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'gameId',
+              'category',
+              'status',
+              'memberIds',
+              'players',
+              'round',
+              'turnPlayerId',
+              'payload',
+              'rematchCount',
+              'clientUpdatedAt',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // ==================== COLLECTION: /hubHistories/{profileId} ====================
+    // Isolated per-player Gaming Hub match history (non-enumerable).
+    match /hubHistories/{profileId} {
+      allow get: if isValidProfileId(profileId);
+      allow list: if false;
+
+      allow create: if isValidProfileId(profileId)
+        && isValidHubGameHistory(incoming(), profileId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidProfileId(profileId)
+        && isValidHubGameHistory(incoming(), profileId)
+        && incoming().profileId == existing().profileId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().totalMatches >= existing().totalMatches
+        && incoming().totalWins >= existing().totalWins
+        && incoming().totalPoints >= existing().totalPoints
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'totalMatches',
+          'totalWins',
+          'totalPoints',
+          'entries',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
     }
   }
 }

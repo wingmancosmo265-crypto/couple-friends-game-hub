@@ -247,6 +247,174 @@
         "kind",
         "createdAt"
       ]
+    },
+    "HubGameRoom": {
+      "title": "HubGameRoom",
+      "description": "Isolated online multiplayer room for the BondBox Gaming Hub (26 Couples, Friends, Everyone, and Special games).",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]{4,8}$",
+          "description": "6-character uppercase alphanumeric room code."
+        },
+        "hostId": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Profile ID of the host who created this Gaming Hub room."
+        },
+        "gameId": {
+          "type": "string",
+          "enum": [
+            "mind_sync",
+            "decode_my_mind",
+            "choose_our_fate",
+            "draw_our_memory",
+            "complete_my_sentence",
+            "relationship_detective",
+            "whos_most_likely",
+            "bluff_master",
+            "silent_chaos",
+            "friend_memory_test",
+            "chaos_wheel",
+            "secret_identity",
+            "emoji_decode",
+            "never_have_i_ever",
+            "rapid_fire",
+            "hub_two_truths",
+            "prediction_game",
+            "word_association",
+            "memory_match",
+            "story_builder",
+            "hot_takes",
+            "photo_challenge",
+            "dare_roulette",
+            "who_said_that",
+            "time_capsule",
+            "the_impostor"
+          ],
+          "description": "Active Gaming Hub game identifier."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["couples", "friends", "everyone", "special"],
+          "description": "Game category."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["lobby", "playing", "results", "closed"],
+          "description": "Room lifecycle state; closed is terminal."
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Bounded array (1-8) of participating player profile IDs."
+        },
+        "players": {
+          "type": "array",
+          "description": "Bounded array (1-8) of native HubPlayer maps with live presence and deterministic scores."
+        },
+        "round": {
+          "type": "integer",
+          "description": "Current round number."
+        },
+        "turnPlayerId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "description": "Current active turn player ID if turn-based."
+        },
+        "payload": {
+          "type": "object",
+          "description": "Native Firestore map storing active game state, prompts, submissions, and votes."
+        },
+        "rematchCount": {
+          "type": "integer",
+          "description": "Count of rematches played in this room."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Monotonic client epoch ms timestamp for state ordering."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the Gaming Hub room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the Gaming Hub room was last updated."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostId",
+        "gameId",
+        "category",
+        "status",
+        "memberIds",
+        "players",
+        "round",
+        "turnPlayerId",
+        "payload",
+        "rematchCount",
+        "clientUpdatedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "HubGameHistory": {
+      "title": "HubGameHistory",
+      "description": "Isolated per-player Gaming Hub match history and aggregate stats keyed by non-enumerable profileId.",
+      "type": "object",
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Profile ID matching the document ID."
+        },
+        "totalMatches": {
+          "type": "integer",
+          "description": "Total Gaming Hub matches completed."
+        },
+        "totalWins": {
+          "type": "integer",
+          "description": "Total Gaming Hub matches won."
+        },
+        "totalPoints": {
+          "type": "integer",
+          "description": "Cumulative points earned across Gaming Hub matches."
+        },
+        "entries": {
+          "type": "array",
+          "description": "Bounded array (0-30) of recent completed Gaming Hub match records."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when history document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when history document was updated."
+        }
+      },
+      "required": [
+        "profileId",
+        "totalMatches",
+        "totalWins",
+        "totalPoints",
+        "entries",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -261,6 +429,14 @@
     "/rooms/{roomCode}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Real-time in-game chat messages scoped strictly to the parent roomCode."
+    },
+    "/hubRooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/HubGameRoom" },
+      "description": "Isolated real-time online multiplayer rooms for the 26 Gaming Hub games."
+    },
+    "/hubHistories/{profileId}": {
+      "schema": { "$ref": "#/entities/HubGameHistory" },
+      "description": "Isolated non-enumerable Gaming Hub match history and statistics per player profile."
     }
   }
 }

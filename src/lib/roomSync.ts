@@ -15,6 +15,10 @@ const ROOM_STORAGE_PREFIX = 'bondbox_room_v1_';
 const CHANNEL_PREFIX = 'bondbox_sync_v1_';
 const PEER_PREFIX = 'bondbox-room-v1-';
 
+export function normalizeRoomCode(roomCode: string): string {
+  return roomCode.trim().toUpperCase();
+}
+
 export function isSyntheticLocalPlayer(player: Player): boolean {
   return player.id.startsWith('p-local-') && !player.isHost;
 }
@@ -60,8 +64,10 @@ export function createInitialRoomState(params: {
   const p0 = initialPlayers[0].id;
   const p1 = initialPlayers[1]?.id ?? '';
 
+  const normalizedCode = normalizeRoomCode(roomCode);
+
   return {
-    roomCode,
+    roomCode: normalizedCode,
     mode,
     connectionMode,
     activeGame: 'hub',
@@ -140,7 +146,9 @@ export function createInitialRoomState(params: {
 
 export function loadRoomFromStorage(roomCode: string): RoomState | null {
   try {
-    const raw = localStorage.getItem(`${ROOM_STORAGE_PREFIX}${roomCode.toUpperCase()}`);
+    const code = normalizeRoomCode(roomCode);
+    if (!code) return null;
+    const raw = localStorage.getItem(`${ROOM_STORAGE_PREFIX}${code}`);
     if (!raw) return null;
     return JSON.parse(raw) as RoomState;
   } catch {
@@ -150,7 +158,9 @@ export function loadRoomFromStorage(roomCode: string): RoomState | null {
 
 export function saveRoomToStorage(state: RoomState): void {
   try {
-    localStorage.setItem(`${ROOM_STORAGE_PREFIX}${state.roomCode.toUpperCase()}`, JSON.stringify(state));
+    const code = normalizeRoomCode(state.roomCode);
+    if (!code) return;
+    localStorage.setItem(`${ROOM_STORAGE_PREFIX}${code}`, JSON.stringify({ ...state, roomCode: code }));
   } catch {
     // Ignore quota errors
   }
@@ -160,7 +170,7 @@ export async function joinRoomViaServer(
   roomCode: string,
   player: Player
 ): Promise<{ ok: true; state: RoomState } | { ok: false; error: string; status: number }> {
-  const code = roomCode.trim().toUpperCase();
+  const code = normalizeRoomCode(roomCode);
   try {
     const res = await fetch(`/api/rooms/${encodeURIComponent(code)}/join`, {
       method: 'POST',
@@ -217,11 +227,13 @@ export class RoomSyncManager {
     initialState: RoomState | null;
     callbacks: RoomSyncCallbacks;
   }) {
-    this.roomCode = params.roomCode.toUpperCase();
+    this.roomCode = normalizeRoomCode(params.roomCode);
     this.localPlayerId = params.localPlayerId;
     this.isHost = params.isHost;
     this.connectionMode = params.connectionMode;
-    this.latestState = params.initialState;
+    this.latestState = params.initialState
+      ? { ...params.initialState, roomCode: this.roomCode }
+      : null;
     this.callbacks = params.callbacks;
 
     this.init();
@@ -441,9 +453,10 @@ export class RoomSyncManager {
 
         const nextState: RoomState = {
           ...this.latestState,
+          roomCode: this.roomCode,
           connectionMode: nextConnMode,
           players: nextPlayers,
-          updatedAt: Date.now(),
+          updatedAt: Math.max(Date.now(), this.latestState.updatedAt + 1),
         };
         this.connectionMode = nextConnMode;
         this.callbacks.onState(nextState);
@@ -455,8 +468,9 @@ export class RoomSyncManager {
         if (filtered.length !== this.latestState.players.length && filtered.length > 0) {
           const nextState: RoomState = {
             ...this.latestState,
+            roomCode: this.roomCode,
             players: filtered,
-            updatedAt: Date.now(),
+            updatedAt: Math.max(Date.now(), this.latestState.updatedAt + 1),
           };
           this.callbacks.onState(nextState);
           this.publishState(nextState);
@@ -523,14 +537,28 @@ export class RoomSyncManager {
     });
   }
 
+  public syncExternalState(nextState: RoomState) {
+    const normalized: RoomState = { ...nextState, roomCode: this.roomCode };
+    if (
+      !this.latestState ||
+      normalized.updatedAt >= this.latestState.updatedAt ||
+      normalized.players.length !== this.latestState.players.length
+    ) {
+      this.latestState = normalized;
+      this.connectionMode = normalized.connectionMode;
+      saveRoomToStorage(normalized);
+    }
+  }
+
   public publishState(nextState: RoomState) {
-    this.latestState = nextState;
-    saveRoomToStorage(nextState);
-    this.pushStateToServer(nextState);
+    const normalized: RoomState = { ...nextState, roomCode: this.roomCode };
+    this.latestState = normalized;
+    saveRoomToStorage(normalized);
+    this.pushStateToServer(normalized);
 
     const msg: SyncMessage = {
       type: 'STATE_SYNC',
-      state: nextState,
+      state: normalized,
       senderId: this.localPlayerId,
     };
     this.broadcastLocal(msg);

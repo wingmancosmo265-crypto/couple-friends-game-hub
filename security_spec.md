@@ -23,3 +23,9 @@
 10. **Client-Forged Timestamp**: User `alice` creating a message with a backdated client timestamp instead of `serverTimestamp()`.
 11. **Oversized Payload / ID Poisoning**: User `alice` creating a message with a 1,500-character text or invalid path ID containing spaces/symbols.
 12. **Unscoped Chat List Query**: User `eve` attempting `list('/rooms/FUN482/messages')` without being included in `participantUids`.
+
+## Gaming Hub Isolated Collection Invariants (`/hubRooms/{roomCode}` & `/hubHistories/{profileId}`)
+
+7. **Isolated Gaming Hub Rooms**: `/hubRooms/{roomCode}` is non-enumerable (`allow list: if false`), requires uppercase alphanumeric room codes (`^[A-Z0-9]{4,8}$`), strictly validates `gameId` against the 26-game allowlist, enforces bounded `memberIds` and `players` lists (`<= 2` for Couples games, `<= 8` for Friends/Everyone/Special), enforces `createdAt == request.time` and `updatedAt == request.time`, locks `roomCode`, `hostId`, and `createdAt` as immutable, and terminally locks `status == 'closed'`.
+8. **Isolated Gaming Hub History**: `/hubHistories/{profileId}` is non-enumerable (`allow list: if false`), keyed by high-entropy `profileId`, enforces monotonic `totalMatches`, `totalWins`, and `totalPoints`, and bounds `entries` to at most 30 recent match summaries.
+

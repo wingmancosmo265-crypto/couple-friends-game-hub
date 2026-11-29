@@ -12,6 +12,8 @@ import { CustomQuizGame } from './components/games/CustomQuizGame';
 import { TicTacToeGame } from './components/games/TicTacToeGame';
 import { TruthOrDareGame } from './components/games/TruthOrDareGame';
 import { TwoTruthsLieGame } from './components/games/TwoTruthsLieGame';
+import { GamingHub } from './gamingHub/components/GamingHub';
+import { readHubRoomCodeFromUrl } from './gamingHub/services/hubFirebase';
 import { WouldYouRatherGame } from './components/games/WouldYouRatherGame';
 import {
   ACHIEVEMENTS,
@@ -74,6 +76,9 @@ export default function App() {
   });
   const [muted, setMuted] = useState<boolean>(() => getSoundMuted());
   const [homeMode, setHomeMode] = useState<GroupMode>('couples');
+  const [gamingHubOpen, setGamingHubOpen] = useState<boolean>(() =>
+    Boolean(readHubRoomCodeFromUrl())
+  );
 
   // Login-free persistent Firebase Profile & Achievements state
   const [profileId] = useState<string>(() => getOrCreateLocalProfileId());
@@ -463,10 +468,13 @@ export default function App() {
 
             setRoom((prev) => {
               if (!prev || prev.roomCode !== cloudState.roomCode) return prev;
-              if (cloudState.updatedAt < prev.updatedAt) return prev;
+              const rosterChanged =
+                prev.players.length !== cloudState.players.length ||
+                prev.players.some((p, i) => cloudState.players[i]?.id !== p.id);
+              if (cloudState.updatedAt < prev.updatedAt && !rosterChanged) return prev;
               if (
                 cloudState.updatedAt === prev.updatedAt &&
-                prev.players.length === cloudState.players.length &&
+                !rosterChanged &&
                 prev.activeGame === cloudState.activeGame
               ) {
                 return prev;
@@ -475,10 +483,12 @@ export default function App() {
                 latestRoomUpdatedAtRef.current,
                 cloudState.updatedAt
               );
-              return {
+              const nextRoom: RoomState = {
                 ...cloudState,
                 chatMessages: prev.chatMessages ?? [],
               };
+              syncRef.current?.syncExternalState(nextRoom);
+              return nextRoom;
             });
             setHomeMode(cloudState.mode);
 
@@ -750,12 +760,8 @@ export default function App() {
     setUnreadChatCount(0);
     setChatOpen(false);
     setJoinError(null);
-    setLocalPlayerId(playerId);
-    setIsHost(true);
-    setHomeMode(mode);
-    setRoom(initialState);
-
-    // Publish room to Firebase Firestore immediately so remote devices can find it by code
+    // Queue initial Firestore room creation BEFORE triggering setRoom so the subscription
+    // effect always awaits the host's initial write before attaching onSnapshot.
     roomCloudChainRef.current = roomCloudChainRef.current
       .catch(() => {})
       .then(() =>
@@ -763,6 +769,11 @@ export default function App() {
           console.warn('[BondBox Cloud Room] Initial cloud room creation failed:', err);
         })
       );
+
+    setLocalPlayerId(playerId);
+    setIsHost(true);
+    setHomeMode(mode);
+    setRoom(initialState);
 
     attachSync({
       roomCode: code,
@@ -1163,6 +1174,8 @@ export default function App() {
               sfx.click();
               if (room) {
                 handleSelectGame('hub');
+              } else {
+                setGamingHubOpen(false);
               }
             }}
             className="font-display text-xl font-extrabold tracking-tight whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
@@ -1201,16 +1214,17 @@ export default function App() {
           ) : (
             <nav
               aria-label="Mode preview navigation"
-              className="hidden sm:flex items-center gap-6 text-sm font-medium"
+              className="flex items-center gap-4 sm:gap-6 text-sm font-medium"
             >
               <button
                 type="button"
                 onClick={() => {
                   sfx.click();
+                  setGamingHubOpen(false);
                   setHomeMode('couples');
                 }}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  homeMode === 'couples'
+                className={`hidden sm:inline-block whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  !gamingHubOpen && homeMode === 'couples'
                     ? 'text-rose-600 dark:text-rose-400 font-semibold underline decoration-2 underline-offset-6'
                     : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
                 }`}
@@ -1221,15 +1235,30 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   sfx.click();
+                  setGamingHubOpen(false);
                   setHomeMode('friends');
                 }}
-                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  homeMode === 'friends'
+                className={`hidden sm:inline-block whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  !gamingHubOpen && homeMode === 'friends'
                     ? 'text-indigo-600 dark:text-indigo-400 font-semibold underline decoration-2 underline-offset-6'
                     : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
                 }`}
               >
                 Friends Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  setGamingHubOpen((open) => !open);
+                }}
+                className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  gamingHubOpen
+                    ? `${theme.accentText} font-semibold underline decoration-2 underline-offset-6`
+                    : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                }`}
+              >
+                Games
               </button>
             </nav>
           )}
@@ -1287,17 +1316,26 @@ export default function App() {
 
       {/* Main Content */}
       {!room ? (
-        <HomeScreen
-          selectedMode={homeMode}
-          onSelectMode={setHomeMode}
-          onCreateRoom={handleCreateRoom}
-          onJoinRoom={handleJoinRoom}
-          joinError={joinError}
-          joiningRoom={joiningRoom}
-          onClearJoinError={() => setJoinError(null)}
-          userProfile={userProfile}
-          onOpenProfileModal={() => setProfileModalOpen(true)}
-        />
+        gamingHubOpen ? (
+          <GamingHub
+            userProfile={userProfile}
+            profileId={profileId}
+            activeMode={homeMode}
+            onClose={() => setGamingHubOpen(false)}
+          />
+        ) : (
+          <HomeScreen
+            selectedMode={homeMode}
+            onSelectMode={setHomeMode}
+            onCreateRoom={handleCreateRoom}
+            onJoinRoom={handleJoinRoom}
+            joinError={joinError}
+            joiningRoom={joiningRoom}
+            onClearJoinError={() => setJoinError(null)}
+            userProfile={userProfile}
+            onOpenProfileModal={() => setProfileModalOpen(true)}
+          />
+        )
       ) : (
         <>
           <PersistentRoomBar

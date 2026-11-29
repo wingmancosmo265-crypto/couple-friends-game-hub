@@ -8,6 +8,7 @@ import {
   limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -87,6 +88,10 @@ const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const PROFILE_ID_STORAGE_KEY = 'bondbox_profile_id_v1';
 const PROFILE_CACHE_STORAGE_KEY = 'bondbox_profile_cache_v1';
 
+function normalizeRoomCode(roomCode: string): string {
+  return roomCode.trim().toUpperCase();
+}
+
 function clampString(val: string, maxLen: number, fallback: string): string {
   const cleaned = val.trim().slice(0, maxLen);
   return cleaned.length > 0 ? cleaned : fallback;
@@ -165,7 +170,7 @@ function parseCloudRoomDoc(
   );
 
   const state: RoomState = {
-    roomCode: String(data.roomCode || fallbackCode).toUpperCase(),
+    roomCode: normalizeRoomCode(String(data.roomCode || fallbackCode)),
     mode,
     connectionMode,
     activeGame,
@@ -409,18 +414,64 @@ export async function persistAchievementStats(
 
 // ==================== CROSS-DEVICE CLOUD ROOM SYNC (FIRESTORE) ====================
 
+async function waitForRoomDocument(
+  roomRef: ReturnType<typeof doc>,
+  options?: { maxAttempts?: number; retryDelaysMs?: number[]; timeoutMs?: number }
+) {
+  const maxAttempts = options?.maxAttempts ?? 4;
+  const retryDelaysMs = options?.retryDelaysMs ?? [250, 500, 900];
+  const timeoutMs = options?.timeoutMs ?? 4000;
+  const deadline = Date.now() + timeoutMs;
+
+  const readOnceWithRemainingTimeout = async () => {
+    const remaining = Math.max(100, deadline - Date.now());
+    const readPromise = getDocFromServer(roomRef).catch(() => getDoc(roomRef));
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        readPromise,
+        new Promise<null>((resolve) => {
+          timerId = setTimeout(() => resolve(null), remaining);
+        }),
+      ]);
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+    }
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const snap = await readOnceWithRemainingTimeout();
+    if (snap && snap.exists()) {
+      return snap;
+    }
+
+    const remaining = deadline - Date.now();
+    if (attempt >= maxAttempts - 1 || remaining <= 0) {
+      break;
+    }
+
+    const delay = Math.min(retryDelaysMs[attempt] ?? 900, remaining);
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  return null;
+}
+
 export async function createCloudRoom(
   room: RoomState,
   hostProfileId: string
 ): Promise<void> {
-  const code = room.roomCode.toUpperCase();
-  if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(hostProfileId)) return;
+  const code = normalizeRoomCode(room.roomCode);
+  if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(hostProfileId)) {
+    throw new Error(`Invalid room code "${code}" or profile ID.`);
+  }
 
   const path = `rooms/${code}`;
+  const roomRef = doc(db, 'rooms', code);
   const maxMembers = room.mode === 'couples' ? 2 : 8;
 
   try {
-    await setDoc(doc(db, 'rooms', code), {
+    await setDoc(roomRef, {
       roomCode: code,
       hostId: hostProfileId,
       mode: room.mode,
@@ -443,6 +494,36 @@ export async function createCloudRoom(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    // Verify full Firestore propagation with exponential backoff starting at 500ms
+    // before the host device attaches live listeners or other players join.
+    const maxAttempts = 5;
+    let delayMs = 500;
+    let propagated = false;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const snap = await getDocFromServer(roomRef).catch(() => getDoc(roomRef));
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data.roomCode === code && data.status === 'active') {
+            propagated = true;
+            break;
+          }
+        }
+      } catch {
+        // Retry until attempts are exhausted
+      }
+
+      if (attempt < maxAttempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        delayMs *= 2;
+      }
+    }
+
+    if (!propagated) {
+      throw new Error(`Timed out waiting for room "${code}" to propagate in Firestore.`);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -453,7 +534,7 @@ export async function joinCloudRoom(params: {
   player: Player;
   profileId: string;
 }): Promise<{ ok: true; state: RoomState } | { ok: false; error: string; status: number }> {
-  const code = params.roomCode.trim().toUpperCase();
+  const code = normalizeRoomCode(params.roomCode);
   if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(params.profileId)) {
     return { ok: false, error: `Invalid room code "${code}".`, status: 400 };
   }
@@ -461,8 +542,14 @@ export async function joinCloudRoom(params: {
   const roomRef = doc(db, 'rooms', code);
 
   try {
-    const snap = await getDoc(roomRef);
-    if (!snap.exists()) {
+    // Retry briefly with backoff & timeout ceiling to handle Firestore propagation delay
+    // if a player enters the room code immediately after the host creates the room.
+    const verifiedSnap = await waitForRoomDocument(roomRef, {
+      maxAttempts: 4,
+      retryDelaysMs: [250, 500, 900],
+      timeoutMs: 4000,
+    });
+    if (!verifiedSnap) {
       return {
         ok: false,
         error: `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`,
@@ -470,75 +557,87 @@ export async function joinCloudRoom(params: {
       };
     }
 
-    const data = snap.data();
-    if (data.status !== 'active') {
-      return {
-        ok: false,
-        error: `Room "${code}" has already ended. Ask the host to create a new room.`,
-        status: 410,
-      };
-    }
-
-    const parsed = parseCloudRoomDoc(data, code);
-    if (!parsed) {
-      return {
-        ok: false,
-        error: `Room "${code}" could not be loaded. Ask the host to create a new room.`,
-        status: 500,
-      };
-    }
-
-    const maxMembers = parsed.state.mode === 'couples' ? 2 : 8;
-    const nextPlayers = [...parsed.state.players];
-    const alreadyIn = nextPlayers.some((p) => p.id === params.player.id);
-
-    if (!alreadyIn) {
-      const placeholderIdx = nextPlayers.findIndex(
-        (p) => p.id.startsWith('p-local-') && !p.isHost
-      );
-      if (placeholderIdx !== -1 && parsed.state.connectionMode === 'passplay') {
-        nextPlayers.splice(placeholderIdx, 1, params.player);
-      } else if (nextPlayers.length >= maxMembers) {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(roomRef);
+      if (!snap.exists()) {
         return {
-          ok: false,
-          error: `Room "${code}" is full (${maxMembers}/${maxMembers} players).`,
-          status: 409,
+          ok: false as const,
+          error: `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`,
+          status: 404,
         };
-      } else {
-        nextPlayers.push(params.player);
       }
-    }
 
-    const existingMemberIds: string[] = Array.isArray(data.memberIds)
-      ? data.memberIds.filter((u: unknown): u is string => typeof u === 'string')
-      : [];
-    const nextMemberIds = existingMemberIds.includes(params.profileId)
-      ? existingMemberIds.slice(0, maxMembers)
-      : [...existingMemberIds, params.profileId].slice(0, maxMembers);
+      const data = snap.data();
+      if (data.status !== 'active') {
+        return {
+          ok: false as const,
+          error: `Room "${code}" has already ended. Ask the host to create a new room.`,
+          status: 410,
+        };
+      }
 
-    const nextConn: ConnectionMode =
-      parsed.state.connectionMode === 'passplay' ? 'webrtc' : parsed.state.connectionMode;
-    const nextUpdatedAt = Math.max(Date.now(), parsed.state.updatedAt + 1);
+      const parsed = parseCloudRoomDoc(data, code);
+      if (!parsed) {
+        return {
+          ok: false as const,
+          error: `Room "${code}" could not be loaded. Ask the host to create a new room.`,
+          status: 500,
+        };
+      }
 
-    const sanitizedPlayers = sanitizePlayersForCloud(nextPlayers, maxMembers);
+      const maxMembers = parsed.state.mode === 'couples' ? 2 : 8;
+      const nextPlayers = [...parsed.state.players];
+      const alreadyIn = nextPlayers.some((p) => p.id === params.player.id);
 
-    await updateDoc(roomRef, {
-      connectionMode: nextConn,
-      memberIds: nextMemberIds,
-      players: sanitizedPlayers,
-      clientUpdatedAt: nextUpdatedAt,
-      updatedAt: serverTimestamp(),
-    });
+      if (!alreadyIn) {
+        const placeholderIdx = nextPlayers.findIndex(
+          (p) => p.id.startsWith('p-local-') && !p.isHost
+        );
+        if (placeholderIdx !== -1 && parsed.state.connectionMode === 'passplay') {
+          nextPlayers.splice(placeholderIdx, 1, params.player);
+        } else if (nextPlayers.length >= maxMembers) {
+          return {
+            ok: false as const,
+            error: `Room "${code}" is full (${maxMembers}/${maxMembers} players).`,
+            status: 409,
+          };
+        } else {
+          nextPlayers.push(params.player);
+        }
+      }
 
-    return {
-      ok: true,
-      state: {
-        ...parsed.state,
+      const existingMemberIds: string[] = Array.isArray(data.memberIds)
+        ? data.memberIds.filter((u: unknown): u is string => typeof u === 'string')
+        : [];
+      const nextMemberIds = existingMemberIds.includes(params.profileId)
+        ? existingMemberIds.slice(0, maxMembers)
+        : [...existingMemberIds, params.profileId].slice(0, maxMembers);
+
+      const nextConn: ConnectionMode =
+        parsed.state.connectionMode === 'passplay' ? 'webrtc' : parsed.state.connectionMode;
+      const nextUpdatedAt = Math.max(Date.now(), parsed.state.updatedAt + 1);
+
+      const sanitizedPlayers = sanitizePlayersForCloud(nextPlayers, maxMembers);
+
+      tx.update(roomRef, {
         connectionMode: nextConn,
+        memberIds: nextMemberIds,
         players: sanitizedPlayers,
-        updatedAt: nextUpdatedAt,
-      },
-    };
+        clientUpdatedAt: nextUpdatedAt,
+        updatedAt: serverTimestamp(),
+      });
+
+      return {
+        ok: true as const,
+        state: {
+          ...parsed.state,
+          roomCode: code,
+          connectionMode: nextConn,
+          players: sanitizedPlayers,
+          updatedAt: nextUpdatedAt,
+        },
+      };
+    });
   } catch (error) {
     console.warn('[BondBox Cloud Room] Join lookup failed:', error);
     return {
@@ -550,7 +649,7 @@ export async function joinCloudRoom(params: {
 }
 
 export async function publishCloudRoomState(room: RoomState): Promise<void> {
-  const code = room.roomCode.toUpperCase();
+  const code = normalizeRoomCode(room.roomCode);
   if (!ROOM_CODE_REGEX.test(code)) return;
 
   const path = `rooms/${code}`;
@@ -582,7 +681,7 @@ export async function sendCloudReaction(
   roomCode: string,
   reaction: FloatingReaction
 ): Promise<void> {
-  const code = roomCode.toUpperCase();
+  const code = normalizeRoomCode(roomCode);
   if (!ROOM_CODE_REGEX.test(code)) return;
   try {
     await updateDoc(doc(db, 'rooms', code), {
@@ -599,7 +698,11 @@ export function subscribeCloudRoom(
   onRoomUpdate: (state: RoomState, lastReaction: FloatingReaction | null) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const code = roomCode.toUpperCase();
+  const code = normalizeRoomCode(roomCode);
+  if (!ROOM_CODE_REGEX.test(code)) {
+    onError?.(new Error(`Invalid room code "${code}"`));
+    return () => {};
+  }
   const roomPath = `rooms/${code}`;
   return onSnapshot(
     doc(db, 'rooms', code),
@@ -627,7 +730,11 @@ export function subscribeCloudChat(
   onMessages: (messages: ChatMessageItem[]) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const code = roomCode.toUpperCase();
+  const code = normalizeRoomCode(roomCode);
+  if (!ROOM_CODE_REGEX.test(code)) {
+    onError?.(new Error(`Invalid room code "${code}"`));
+    return () => {};
+  }
   const path = `rooms/${code}/messages`;
   const q = query(
     collection(db, 'rooms', code, 'messages'),
@@ -674,7 +781,7 @@ export async function sendCloudChatMessage(params: {
   text: string;
   kind: 'chat' | 'quick';
 }): Promise<void> {
-  const code = params.roomCode.toUpperCase();
+  const code = normalizeRoomCode(params.roomCode);
   const msgId = params.messageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `m-${Date.now()}`;
   const path = `rooms/${code}/messages/${msgId}`;
 
@@ -702,7 +809,7 @@ export async function leaveCloudRoom(params: {
   profileId: string;
   playerId?: string;
 }): Promise<void> {
-  const code = params.roomCode.toUpperCase();
+  const code = normalizeRoomCode(params.roomCode);
   if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(params.profileId)) return;
   const roomRef = doc(db, 'rooms', code);
 
