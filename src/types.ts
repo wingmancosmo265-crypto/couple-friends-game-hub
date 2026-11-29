@@ -128,12 +128,35 @@ export interface TwoTruthsState {
   scoreCommitted: boolean;
 }
 
+export interface ChatMessageItem {
+  id: string;
+  senderId: string;
+  senderUid?: string;
+  senderName: string;
+  senderAvatar: string;
+  text: string;
+  kind: 'chat' | 'quick';
+  createdAt: number;
+  source?: 'cloud' | 'local';
+}
+
+export interface UserProfileData {
+  uid: string;
+  displayName: string;
+  avatar: string;
+  favoriteMode: GroupMode;
+  email: string;
+  gamesPlayed: number;
+  totalScore: number;
+}
+
 export interface RoomState {
   roomCode: string;
   mode: GroupMode;
   connectionMode: ConnectionMode;
   activeGame: GameId;
   players: Player[];
+  chatMessages: ChatMessageItem[];
   compatibilityScore: number; // 0-100 rolling couple sync score
   compatibilitySamples: number;
   createdAt: number;
@@ -152,4 +175,5 @@ export type SyncMessage =
   | { type: 'STATE_REQUEST'; senderId: string }
   | { type: 'PLAYER_JOIN'; player: Player; senderId: string }
   | { type: 'PLAYER_LEAVE'; playerId: string; senderId: string }
-  | { type: 'REACTION'; reaction: FloatingReaction; senderId: string };
+  | { type: 'REACTION'; reaction: FloatingReaction; senderId: string }
+  | { type: 'CHAT_MESSAGE'; message: ChatMessageItem; senderId: string };

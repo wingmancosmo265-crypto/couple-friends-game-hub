@@ -1,0 +1,331 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL PRIMITIVES ====================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 8 && code.matches('^[A-Z0-9]{4,8}$');
+    }
+
+    function isValidMode(mode) {
+      return mode is string && (mode == 'couples' || mode == 'friends');
+    }
+
+    function isBoundedUidList(listVal, maxLen) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= maxLen
+        && listVal[0] is string
+        && listVal[0].size() >= 1
+        && listVal[0].size() <= 128;
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'avatar',
+          'favoriteMode',
+          'email',
+          'gamesPlayed',
+          'totalScore',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'avatar',
+          'favoriteMode',
+          'email',
+          'gamesPlayed',
+          'totalScore',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && data.avatar is string && data.avatar.size() >= 1 && data.avatar.size() <= 12
+        && isValidMode(data.favoriteMode)
+        && data.email is string && data.email.size() <= 120
+        && data.gamesPlayed is int && data.gamesPlayed >= 0 && data.gamesPlayed <= 100000
+        && data.totalScore is int && data.totalScore >= 0 && data.totalScore <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatRoom(data, roomCode) {
+      let maxMembers = data.mode == 'couples' ? 2 : 8;
+      return data.keys().hasAll([
+          'roomCode',
+          'hostUid',
+          'mode',
+          'status',
+          'memberUids',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostUid',
+          'mode',
+          'status',
+          'memberUids',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.hostUid is string && isValidId(data.hostUid)
+        && isValidMode(data.mode)
+        && data.status is string && (data.status == 'active' || data.status == 'closed')
+        && isBoundedUidList(data.memberUids, maxMembers)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomMember(data, roomCode, memberUid) {
+      return data.keys().hasAll(['uid', 'roomCode', 'displayName', 'avatar', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'roomCode', 'displayName', 'avatar', 'joinedAt'])
+        && data.uid is string && data.uid == memberUid && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+        && data.avatar is string && data.avatar.size() >= 1 && data.avatar.size() <= 12
+        && data.joinedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'senderAvatar',
+          'text',
+          'kind',
+          'participantUids',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'senderAvatar',
+          'text',
+          'kind',
+          'participantUids',
+          'createdAt'
+        ])
+        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.senderUid is string && data.senderUid == request.auth.uid && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 24
+        && data.senderAvatar is string && data.senderAvatar.size() >= 1 && data.senderAvatar.size() <= 12
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 400
+        && data.kind is string && (data.kind == 'chat' || data.kind == 'quick')
+        && isBoundedUidList(data.participantUids, 8)
+        && request.auth.uid in data.participantUids
+        && data.createdAt is timestamp;
+    }
+
+    // ==================== COLLECTION: /users/{userId} ====================
+    // PII Isolation (Pillar 6): Strictly owner-only; no list access.
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (incoming().email == '' || incoming().email == request.auth.token.email)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().gamesPlayed == 0
+        && incoming().totalScore == 0;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update display preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatar', 'favoriteMode', 'updatedAt'])
+          ||
+          // Action 2: Increment session stats
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['gamesPlayed', 'totalScore', 'updatedAt'])
+            && incoming().gamesPlayed >= existing().gamesPlayed
+            && incoming().totalScore >= existing().totalScore
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    // ==================== COLLECTION: /rooms/{roomCode} ====================
+    match /rooms/{roomCode} {
+      // Single-document lookup requires knowing the exact roomCode; listing all rooms is forbidden.
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidChatRoom(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().memberUids.size() == 1
+        && incoming().memberUids[0] == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid));
+
+      allow update: if isVerifiedUser()
+        && isValidRoomCode(roomCode)
+        && isValidChatRoom(incoming(), roomCode)
+        && existing().status == 'active'
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostUid == existing().hostUid
+        && incoming().mode == existing().mode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1 (Tier 1 Host): Close the room (terminal state)
+          (
+            existing().hostUid == request.auth.uid
+            && incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Action 2 (Tier 2 Member Join): Add ONLY self atomically with /members/{uid}
+          (
+            incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+            && !(request.auth.uid in existing().memberUids)
+            && request.auth.uid in incoming().memberUids
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && existsAfter(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid))
+          )
+          ||
+          // Action 3 (Tier 2 Member Leave): Remove ONLY self
+          (
+            incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+            && request.auth.uid in existing().memberUids
+            && !(request.auth.uid in incoming().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() - 1
+            && existing().memberUids.hasAll(incoming().memberUids)
+          )
+        );
+
+      allow delete: if false;
+
+      // ==================== SUBCOLLECTION: /rooms/{roomCode}/members/{memberUid} ====================
+      match /members/{memberUid} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && (
+            isOwner(memberUid)
+            || exists(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid))
+          );
+
+        allow list: if false;
+
+        allow create: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && isOwner(memberUid)
+          && isValidRoomMember(incoming(), roomCode, memberUid)
+          && incoming().joinedAt == request.time
+          && existsAfter(/databases/$(database)/documents/rooms/$(roomCode))
+          && getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'active'
+          && request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+
+        allow update: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && isOwner(memberUid)
+          && isValidRoomMember(incoming(), roomCode, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().roomCode == existing().roomCode
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatar'])
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'active';
+
+        allow delete: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(memberUid)
+          && isOwner(memberUid);
+      }
+
+      // ==================== SUBCOLLECTION: /rooms/{roomCode}/messages/{messageId} ====================
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(messageId)
+          && request.auth.uid in existing().participantUids
+          && exists(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid));
+
+        // Pillar 8 Secure List Query: explicitly checks resource.data against request.auth.uid with zero get()/exists()
+        allow list: if isSignedIn()
+          && request.auth.uid in existing().participantUids;
+
+        // Pillar 1 Master Gate: parent room must be active, sender must be a member, and participantUids must be a subset of room memberUids
+        allow create: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), roomCode)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && get(/databases/$(database)/documents/rooms/$(roomCode)).data.status == 'active'
+          && get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids.hasAll(incoming().participantUids)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid));
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidRoomCode(roomCode)
+          && isValidId(messageId)
+          && existing().senderUid == request.auth.uid
+          && exists(/databases/$(database)/documents/rooms/$(roomCode)/members/$(request.auth.uid));
+      }
+    }
+  }
+}

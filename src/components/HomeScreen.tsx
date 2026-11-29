@@ -1,15 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Globe,
   Heart,
+  LogIn,
   MonitorSmartphone,
   Smartphone,
   Users,
 } from 'lucide-react';
 import { AVATAR_OPTIONS } from '../data/prompts';
 import { sfx } from '../lib/sound';
-import type { ConnectionMode, GroupMode } from '../types';
+import type { ConnectionMode, GroupMode, UserProfileData } from '../types';
 import { getModeTheme } from './ThemeHelpers';
 
 const COUPLES_ART = '/src/assets/images/couples_mode_art_1795938761433.jpg';
@@ -32,6 +33,8 @@ interface HomeScreenProps {
   }) => void;
   joinError: string | null;
   onClearJoinError: () => void;
+  userProfile: UserProfileData | null;
+  onOpenAuthModal: () => void;
 }
 
 export function HomeScreen({
@@ -41,15 +44,24 @@ export function HomeScreen({
   onJoinRoom,
   joinError,
   onClearJoinError,
+  userProfile,
+  onOpenAuthModal,
 }: HomeScreenProps) {
   const [actionTab, setActionTab] = useState<'create' | 'join'>('create');
-  const [nickname, setNickname] = useState('');
-  const [avatar, setAvatar] = useState(selectedMode === 'couples' ? '🦊' : '⚡');
+  const [nickname, setNickname] = useState(userProfile?.displayName ?? '');
+  const [avatar, setAvatar] = useState(userProfile?.avatar ?? (selectedMode === 'couples' ? '🦊' : '⚡'));
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>('passplay');
   const [joinCode, setJoinCode] = useState('');
   const [joinTransport, setJoinTransport] = useState<'local' | 'webrtc'>('local');
   const [couplesImgFailed, setCouplesImgFailed] = useState(false);
   const [friendsImgFailed, setFriendsImgFailed] = useState(false);
+
+  useEffect(() => {
+    if (userProfile) {
+      setNickname((prev) => (prev.trim() ? prev : userProfile.displayName));
+      setAvatar(userProfile.avatar);
+    }
+  }, [userProfile]);
 
   const theme = getModeTheme(selectedMode);
 
@@ -256,6 +268,41 @@ export function HomeScreen({
           id="room-studio"
           className={`lg:col-span-5 rounded-3xl p-6 sm:p-7 shadow-sm ${theme.surface}`}
         >
+          {/* Account status strip inside Room Studio */}
+          <div className="flex items-center justify-between gap-2 pb-4 mb-4 border-b border-stone-100 dark:border-slate-800/80 text-xs">
+            {userProfile ? (
+              <>
+                <span className="text-stone-600 dark:text-slate-300 truncate">
+                  Signed in as <strong className="text-stone-900 dark:text-white">{userProfile.avatar} {userProfile.displayName}</strong> · {userProfile.totalScore} pts
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  className={`font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
+                >
+                  Edit Profile
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="text-stone-500 dark:text-slate-400">
+                  Play as guest or sign in for cloud chat &amp; stats
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.click();
+                    onOpenAuthModal();
+                  }}
+                  className={`font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+              </>
+            )}
+          </div>
+
           {/* Segmented Create / Join Control */}
           <div className={`grid grid-cols-2 p-1 rounded-xl mb-6 ${theme.surfaceSubtle}`}>
             <button

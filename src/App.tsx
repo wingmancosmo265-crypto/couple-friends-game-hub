@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Moon, Sun, Volume2, VolumeX } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { LogIn, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
+import { AuthModal } from './components/AuthModal';
 import { FloatingReactionsOverlay } from './components/FloatingReactionsOverlay';
 import { HomeScreen } from './components/HomeScreen';
+import { RoomChatDrawer } from './components/RoomChatDrawer';
 import { PersistentRoomBar, RoomHub } from './components/RoomHub';
 import { getModeTheme } from './components/ThemeHelpers';
 import { CustomQuizGame } from './components/games/CustomQuizGame';
@@ -10,6 +13,19 @@ import { TruthOrDareGame } from './components/games/TruthOrDareGame';
 import { TwoTruthsLieGame } from './components/games/TwoTruthsLieGame';
 import { WouldYouRatherGame } from './components/games/WouldYouRatherGame';
 import {
+  auth,
+  leaveCloudRoom,
+  loadOrCreateUserProfile,
+  recordUserSessionStats,
+  sendCloudChatMessage,
+  signInWithGoogle,
+  signOutUser,
+  subscribeCloudChat,
+  subscribeCloudRoomMembers,
+  syncCloudRoomMembership,
+  updateUserProfilePreferences,
+} from './lib/firebase';
+import {
   createInitialRoomState,
   generateRoomCode,
   loadRoomFromStorage,
@@ -17,6 +33,7 @@ import {
 } from './lib/roomSync';
 import { getSoundMuted, setSoundMuted, sfx } from './lib/sound';
 import type {
+  ChatMessageItem,
   ConnectionMode,
   FloatingReaction,
   GameId,
@@ -24,6 +41,7 @@ import type {
   Player,
   RoomState,
   SyncStatus,
+  UserProfileData,
 } from './types';
 
 function createPlayerId(): string {
@@ -44,6 +62,15 @@ export default function App() {
   const [muted, setMuted] = useState<boolean>(() => getSoundMuted());
   const [homeMode, setHomeMode] = useState<GroupMode>('couples');
 
+  // Firebase Auth & Profile state
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [userProfile, setUserProfile] = useState<UserProfileData | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Room & Multiplayer state
   const [room, setRoom] = useState<RoomState | null>(null);
   const [localPlayerId, setLocalPlayerId] = useState<string>('');
   const [isHost, setIsHost] = useState<boolean>(false);
@@ -52,7 +79,23 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
+  // Live In-Game Chat state (combines Firestore cloud chat + local/WebRTC room chat)
+  const [chatOpen, setChatOpen] = useState<boolean>(false);
+  const [unreadChatCount, setUnreadChatCount] = useState<boolean | number>(0);
+  const [cloudMessages, setCloudMessages] = useState<ChatMessageItem[]>([]);
+  const [cloudMemberUids, setCloudMemberUids] = useState<string[]>([]);
+  const [cloudChatConnected, setCloudChatConnected] = useState<boolean>(false);
+
   const syncRef = useRef<RoomSyncManager | null>(null);
+  const chatOpenRef = useRef<boolean>(false);
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) {
+      setUnreadChatCount(0);
+    }
+  }, [chatOpen]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -63,6 +106,126 @@ export default function App() {
       // Ignore
     }
   }, [darkMode]);
+
+  // Firebase Auth listener & automatic profile hydration
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+
+      if (!user) {
+        setUserProfile(null);
+        setCloudMessages([]);
+        setCloudMemberUids([]);
+        setCloudChatConnected(false);
+        return;
+      }
+
+      try {
+        const loaded = await loadOrCreateUserProfile(user, {
+          avatar: '🦊',
+          favoriteMode: homeMode,
+        });
+        setUserProfile(loaded);
+        setHomeMode((prev) => (room ? prev : loaded.favoriteMode));
+      } catch (err) {
+        console.warn('[BondBox Auth] Could not load profile:', err);
+      }
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Cloud Firestore real-time room chat subscription when signed in & inside a room
+  useEffect(() => {
+    if (!authReady || !firebaseUser || !room?.roomCode) {
+      setCloudMessages([]);
+      setCloudMemberUids([]);
+      setCloudChatConnected(false);
+      return;
+    }
+
+    let cancelled = false;
+    let unsubRoom: (() => void) | null = null;
+    let unsubChat: (() => void) | null = null;
+
+    const currentLocalPlayer =
+      room.players.find((p) => p.id === localPlayerId) ?? room.players[0];
+    const displayName = currentLocalPlayer?.name || userProfile?.displayName || 'Player';
+    const avatar = currentLocalPlayer?.avatar || userProfile?.avatar || '🦊';
+
+    (async () => {
+      try {
+        const uids = await syncCloudRoomMembership({
+          roomCode: room.roomCode,
+          mode: room.mode,
+          uid: firebaseUser.uid,
+          displayName,
+          avatar,
+        });
+        if (cancelled) return;
+        setCloudMemberUids(uids);
+        setCloudChatConnected(true);
+
+        unsubRoom = subscribeCloudRoomMembers(
+          room.roomCode,
+          (liveUids) => {
+            if (!cancelled) setCloudMemberUids(liveUids);
+          },
+          () => {
+            if (!cancelled) setCloudChatConnected(false);
+          }
+        );
+
+        unsubChat = subscribeCloudChat(
+          room.roomCode,
+          firebaseUser.uid,
+          (incomingCloud) => {
+            if (cancelled) return;
+            let newForeignCount = 0;
+            for (const m of incomingCloud) {
+              if (!seenMsgIdsRef.current.has(m.id)) {
+                seenMsgIdsRef.current.add(m.id);
+                if (m.senderUid !== firebaseUser.uid && !chatOpenRef.current) {
+                  newForeignCount += 1;
+                }
+              }
+            }
+            if (newForeignCount > 0) {
+              sfx.reaction();
+              setUnreadChatCount((c) => Number(c) + newForeignCount);
+            }
+            setCloudMessages(incomingCloud);
+          },
+          () => {
+            if (!cancelled) setCloudChatConnected(false);
+          }
+        );
+      } catch (err) {
+        console.warn('[BondBox Cloud Chat] Falling back to local room chat:', err);
+        if (!cancelled) setCloudChatConnected(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubRoom?.();
+      unsubChat?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, firebaseUser?.uid, room?.roomCode]);
+
+  // Merge local/WebRTC room chatMessages + Firestore cloudMessages deduplicated by ID
+  const mergedMessages = useMemo(() => {
+    const map = new Map<string, ChatMessageItem>();
+    for (const m of room?.chatMessages ?? []) {
+      map.set(m.id, m);
+    }
+    for (const m of cloudMessages) {
+      map.set(m.id, m);
+    }
+    return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }, [room?.chatMessages, cloudMessages]);
 
   // Prune expired floating reactions
   useEffect(() => {
@@ -78,7 +241,6 @@ export default function App() {
     setReactions((prev) => [...prev.slice(-18), reaction]);
   }, []);
 
-  // Tear down existing sync transport cleanly
   const teardownSync = useCallback(() => {
     if (syncRef.current) {
       syncRef.current.destroy();
@@ -90,6 +252,26 @@ export default function App() {
   useEffect(() => {
     return () => teardownSync();
   }, [teardownSync]);
+
+  const appendLocalChatMessage = useCallback((msg: ChatMessageItem, isIncoming: boolean) => {
+    const isNew = !seenMsgIdsRef.current.has(msg.id);
+    seenMsgIdsRef.current.add(msg.id);
+
+    setRoom((prev) => {
+      if (!prev) return prev;
+      const existing = prev.chatMessages ?? [];
+      if (existing.some((m) => m.id === msg.id)) return prev;
+      return {
+        ...prev,
+        chatMessages: [...existing.slice(-99), msg],
+      };
+    });
+
+    if (isIncoming && isNew && !chatOpenRef.current) {
+      sfx.reaction();
+      setUnreadChatCount((c) => Number(c) + 1);
+    }
+  }, []);
 
   const attachSync = useCallback(
     (params: {
@@ -109,13 +291,19 @@ export default function App() {
         initialState: params.initialState,
         callbacks: {
           onState: (incoming) => {
-            setRoom(incoming);
+            setRoom({
+              ...incoming,
+              chatMessages: Array.isArray(incoming.chatMessages) ? incoming.chatMessages : [],
+            });
             setHomeMode(incoming.mode);
             setJoinError(null);
           },
           onReaction: (reaction) => {
             sfx.reaction();
             spawnReactionLocally(reaction);
+          },
+          onChatMessage: (message) => {
+            appendLocalChatMessage(message, true);
           },
           onStatusChange: (status) => {
             setSyncStatus(status);
@@ -133,10 +321,9 @@ export default function App() {
         manager.announceJoin(params.joiningPlayer);
       }
     },
-    [spawnReactionLocally, teardownSync]
+    [appendLocalChatMessage, spawnReactionLocally, teardownSync]
   );
 
-  // Authoritative state update helper that persists + broadcasts
   const updateRoom = useCallback((updater: (prev: RoomState) => RoomState) => {
     setRoom((prev) => {
       if (!prev) return prev;
@@ -145,6 +332,46 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleSignInGoogle = async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+      sfx.join();
+      setAuthModalOpen(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError('Could not complete Google sign-in. Please allow popups and try again.');
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    setUserProfile(null);
+  };
+
+  const handleSaveProfile = async (updates: {
+    displayName: string;
+    avatar: string;
+    favoriteMode: GroupMode;
+  }) => {
+    if (!firebaseUser || !userProfile) return;
+    await updateUserProfilePreferences(firebaseUser.uid, updates);
+    setUserProfile({
+      ...userProfile,
+      displayName: updates.displayName,
+      avatar: updates.avatar,
+      favoriteMode: updates.favoriteMode,
+    });
+    if (!room) {
+      setHomeMode(updates.favoriteMode);
+    }
+  };
 
   const handleCreateRoom = ({
     mode,
@@ -175,6 +402,9 @@ export default function App() {
       hostPlayer,
     });
 
+    seenMsgIdsRef.current.clear();
+    setUnreadChatCount(0);
+    setChatOpen(false);
     setJoinError(null);
     setLocalPlayerId(playerId);
     setIsHost(true);
@@ -213,6 +443,10 @@ export default function App() {
       joinedAt: Date.now(),
     };
 
+    seenMsgIdsRef.current.clear();
+    setUnreadChatCount(0);
+    setChatOpen(false);
+
     const cached = loadRoomFromStorage(code);
 
     if (connectionMode === 'local') {
@@ -231,6 +465,7 @@ export default function App() {
 
       const updated: RoomState = {
         ...cached,
+        chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
         connectionMode: cached.connectionMode === 'passplay' ? 'local' : cached.connectionMode,
         players: [...cached.players, joiningPlayer],
         updatedAt: Date.now(),
@@ -254,7 +489,6 @@ export default function App() {
       return;
     }
 
-    // WebRTC join flow: if already in same browser storage use it immediately, else connect via PeerJS
     setJoinError(null);
     setLocalPlayerId(playerId);
     setIsHost(false);
@@ -264,8 +498,16 @@ export default function App() {
       const alreadyIn = cached.players.some((p) => p.id === playerId);
       const nextRoom: RoomState =
         !alreadyIn && cached.players.length < maxPlayers
-          ? { ...cached, players: [...cached.players, joiningPlayer], updatedAt: Date.now() }
-          : cached;
+          ? {
+              ...cached,
+              chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
+              players: [...cached.players, joiningPlayer],
+              updatedAt: Date.now(),
+            }
+          : {
+              ...cached,
+              chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
+            };
       setRoom(nextRoom);
       setHomeMode(nextRoom.mode);
       attachSync({
@@ -278,7 +520,6 @@ export default function App() {
       });
       syncRef.current?.publishState(nextRoom);
     } else {
-      // Wait for host WebRTC state sync
       const placeholder = createInitialRoomState({
         roomCode: code,
         mode: homeMode,
@@ -297,8 +538,23 @@ export default function App() {
     }
   };
 
-  const handleLeaveRoom = () => {
+  const handleLeaveRoom = async () => {
+    if (room && firebaseUser) {
+      // Save earned session score to persistent user profile if points > 0
+      const me = room.players.find((p) => p.id === localPlayerId);
+      if (userProfile && me && me.score > 0) {
+        recordUserSessionStats(firebaseUser.uid, userProfile, me.score)
+          .then((updated) => setUserProfile(updated))
+          .catch(() => {});
+      }
+      leaveCloudRoom({ roomCode: room.roomCode, uid: firebaseUser.uid }).catch(() => {});
+    }
+
     teardownSync();
+    setChatOpen(false);
+    setUnreadChatCount(0);
+    setCloudMessages([]);
+    setCloudMemberUids([]);
     setRoom(null);
     setIsHost(false);
     setLocalPlayerId('');
@@ -310,7 +566,6 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(room.roomCode);
     } catch {
-      // Fallback copy via temporary input
       const input = document.createElement('input');
       input.value = room.roomCode;
       document.body.appendChild(input);
@@ -336,6 +591,55 @@ export default function App() {
     };
     spawnReactionLocally(reaction);
     syncRef.current?.sendReaction(reaction);
+  };
+
+  const handleSendChatMessage = ({
+    text,
+    kind,
+    sender,
+  }: {
+    text: string;
+    kind: 'chat' | 'quick';
+    sender: Player;
+  }) => {
+    if (!room) return;
+    const messageId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const item: ChatMessageItem = {
+      id: messageId,
+      senderId: sender.id,
+      senderUid: firebaseUser?.uid,
+      senderName: sender.name.slice(0, 24),
+      senderAvatar: sender.avatar.slice(0, 12),
+      text: text.trim().slice(0, 400),
+      kind,
+      createdAt: Date.now(),
+      source: cloudChatConnected && firebaseUser ? 'cloud' : 'local',
+    };
+
+    // Immediate optimistic local + BroadcastChannel/WebRTC broadcast
+    seenMsgIdsRef.current.add(messageId);
+    updateRoom((prev) => ({
+      ...prev,
+      chatMessages: [...(prev.chatMessages ?? []).slice(-99), item],
+    }));
+    syncRef.current?.sendChatMessage(item);
+
+    // Real-time cloud persistence via Firestore when signed in
+    if (firebaseUser && cloudChatConnected) {
+      sendCloudChatMessage({
+        roomCode: room.roomCode,
+        messageId,
+        senderUid: firebaseUser.uid,
+        senderName: item.senderName,
+        senderAvatar: item.senderAvatar,
+        text: item.text,
+        kind: item.kind,
+        participantUids:
+          cloudMemberUids.length > 0 ? cloudMemberUids : [firebaseUser.uid],
+      }).catch((err) => {
+        console.warn('[BondBox Cloud Chat] Send failed, kept in local room sync:', err);
+      });
+    }
   };
 
   const handleToggleConnectionMode = (nextConn: ConnectionMode) => {
@@ -437,7 +741,7 @@ export default function App() {
       <header
         className={`sticky top-0 z-40 h-14 backdrop-blur-md bg-white/85 dark:bg-slate-950/80 border-b ${theme.border}`}
       >
-        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-6">
+        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sm:gap-6">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
@@ -516,8 +820,8 @@ export default function App() {
             </nav>
           )}
 
-          {/* Zone 3: Sound Mute & Light/Dark Toggle */}
-          <div className="flex items-center gap-1 shrink-0">
+          {/* Zone 3: Sound Mute, Theme Toggle & Google Account */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -528,9 +832,9 @@ export default function App() {
               }}
               aria-label={muted ? 'Unmute sound effects' : 'Mute sound effects'}
               title={muted ? 'Unmute sounds' : 'Mute sounds'}
-              className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              {muted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
 
             <button
@@ -541,9 +845,33 @@ export default function App() {
               }}
               aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
               title={darkMode ? 'Light mode' : 'Dark mode'}
-              className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              {darkMode ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                sfx.click();
+                setAuthError(null);
+                setAuthModalOpen(true);
+              }}
+              className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                userProfile ? theme.secondaryBtn : theme.primaryBtn
+              }`}
+            >
+              {userProfile ? (
+                <>
+                  <span className="text-base leading-none">{userProfile.avatar}</span>
+                  <span className="max-w-[84px] truncate">{userProfile.displayName}</span>
+                </>
+              ) : (
+                <>
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </>
+              )}
             </button>
           </div>
         </div>
@@ -558,6 +886,11 @@ export default function App() {
           onJoinRoom={handleJoinRoom}
           joinError={joinError}
           onClearJoinError={() => setJoinError(null)}
+          userProfile={userProfile}
+          onOpenAuthModal={() => {
+            setAuthError(null);
+            setAuthModalOpen(true);
+          }}
         />
       ) : (
         <>
@@ -629,11 +962,41 @@ export default function App() {
               onExitToHub={() => handleSelectGame('hub')}
             />
           )}
+
+          {/* Live In-Game Room Chat Drawer (available across lobby & all 5 games) */}
+          <RoomChatDrawer
+            room={room}
+            messages={mergedMessages}
+            localPlayerId={localPlayerId}
+            signedInUid={firebaseUser?.uid ?? null}
+            cloudConnected={cloudChatConnected}
+            isOpen={chatOpen}
+            unreadCount={Number(unreadChatCount)}
+            onOpenChange={setChatOpen}
+            onSendMessage={handleSendChatMessage}
+            onOpenAuthModal={() => {
+              setAuthError(null);
+              setAuthModalOpen(true);
+            }}
+          />
         </>
       )}
 
       {/* Synced Floating Emoji Reactions */}
       <FloatingReactionsOverlay reactions={reactions} />
+
+      {/* Google Login & Player Profile Modal */}
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        mode={activeMode}
+        profile={userProfile}
+        authLoading={authLoading}
+        authError={authError}
+        onSignInGoogle={handleSignInGoogle}
+        onSignOut={handleSignOut}
+        onSaveProfile={handleSaveProfile}
+      />
     </div>
   );
 }

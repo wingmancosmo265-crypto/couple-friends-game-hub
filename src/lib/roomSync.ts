@@ -1,6 +1,7 @@
 import Peer, { type DataConnection } from 'peerjs';
 import { createStarterQuiz, WYR_DECKS } from '../data/prompts';
 import type {
+  ChatMessageItem,
   ConnectionMode,
   FloatingReaction,
   GroupMode,
@@ -61,6 +62,7 @@ export function createInitialRoomState(params: {
     connectionMode,
     activeGame: 'hub',
     players: initialPlayers,
+    chatMessages: [],
     compatibilityScore: 84,
     compatibilitySamples: 0,
     createdAt: now,
@@ -153,6 +155,7 @@ export function saveRoomToStorage(state: RoomState): void {
 export interface RoomSyncCallbacks {
   onState: (state: RoomState) => void;
   onReaction: (reaction: FloatingReaction) => void;
+  onChatMessage?: (message: ChatMessageItem) => void;
   onStatusChange: (status: SyncStatus) => void;
   onError?: (msg: string) => void;
 }
@@ -374,6 +377,11 @@ export class RoomSyncManager {
       if (this.isHost) {
         this.relayWebRTC(msg, fromPeerId);
       }
+    } else if (msg.type === 'CHAT_MESSAGE') {
+      this.callbacks.onChatMessage?.(msg.message);
+      if (this.isHost) {
+        this.relayWebRTC(msg, fromPeerId);
+      }
     }
   }
 
@@ -435,6 +443,17 @@ export class RoomSyncManager {
     const msg: SyncMessage = {
       type: 'REACTION',
       reaction,
+      senderId: this.localPlayerId,
+    };
+    this.broadcastLocal(msg);
+    this.relayWebRTC(msg);
+  }
+
+  public sendChatMessage(message: ChatMessageItem) {
+    if (this.connectionMode === 'passplay') return;
+    const msg: SyncMessage = {
+      type: 'CHAT_MESSAGE',
+      message,
       senderId: this.localPlayerId,
     };
     this.broadcastLocal(msg);
