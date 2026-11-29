@@ -26,7 +26,12 @@ import {
 import type {
   AchievementStatsDelta,
   ChatMessageItem,
+  ConnectionMode,
+  FloatingReaction,
+  GameId,
   GroupMode,
+  Player,
+  RoomState,
   UserProfileData,
 } from '../types';
 
@@ -85,6 +90,102 @@ const PROFILE_CACHE_STORAGE_KEY = 'bondbox_profile_cache_v1';
 function clampString(val: string, maxLen: number, fallback: string): string {
   const cleaned = val.trim().slice(0, maxLen);
   return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function stripUndefined<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) {
+      out[k] = stripUndefined(v);
+    }
+  }
+  return out as T;
+}
+
+function sanitizePlayersForCloud(players: Player[], maxLen: number): Player[] {
+  return players.slice(0, maxLen).map((p, idx) => ({
+    id: clampString(String(p.id || `p-${idx}`), 64, `p-${idx}`),
+    name: clampString(String(p.name || `Player ${idx + 1}`), 30, `Player ${idx + 1}`),
+    avatar: clampString(String(p.avatar || '🦊'), 12, '🦊'),
+    score: Math.max(0, Math.round(Number(p.score) || 0)),
+    isHost: Boolean(p.isHost),
+    joinedAt: Math.max(0, Math.round(Number(p.joinedAt) || Date.now())),
+  }));
+}
+
+function sanitizeReactionForCloud(reaction: FloatingReaction | null): FloatingReaction | null {
+  if (!reaction) return null;
+  return {
+    id: clampString(String(reaction.id || `rx-${Date.now()}`), 64, `rx-${Date.now()}`),
+    emoji: clampString(String(reaction.emoji || '🎉'), 12, '🎉'),
+    senderName: clampString(String(reaction.senderName || 'Player'), 30, 'Player'),
+    x: Number.isFinite(reaction.x) ? reaction.x : 50,
+    driftX: Number.isFinite(reaction.driftX) ? reaction.driftX : 0,
+    createdAt: Math.max(0, Math.round(Number(reaction.createdAt) || Date.now())),
+  };
+}
+
+function parseCloudRoomDoc(
+  data: Record<string, unknown>,
+  fallbackCode: string
+): { state: RoomState; lastReaction: FloatingReaction | null } | null {
+  if (!data || typeof data.gameState !== 'object' || !data.gameState) return null;
+  const gs = data.gameState as Record<string, unknown>;
+  if (!gs.quiz || !gs.tictactoe || !gs.wyr || !gs.tod || !gs.twotruths) return null;
+
+  const mode: GroupMode = data.mode === 'friends' ? 'friends' : 'couples';
+  const connRaw = data.connectionMode;
+  const connectionMode: ConnectionMode =
+    connRaw === 'passplay' || connRaw === 'local' || connRaw === 'webrtc' ? connRaw : 'webrtc';
+  const gameRaw = data.activeGame;
+  const activeGame: GameId =
+    gameRaw === 'hub' ||
+    gameRaw === 'quiz' ||
+    gameRaw === 'tictactoe' ||
+    gameRaw === 'wyr' ||
+    gameRaw === 'tod' ||
+    gameRaw === 'twotruths'
+      ? gameRaw
+      : 'hub';
+
+  const rawPlayers = Array.isArray(data.players) ? (data.players as Player[]) : [];
+  if (rawPlayers.length === 0) return null;
+
+  const createdAt =
+    data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now();
+  const updatedAt = Math.max(
+    0,
+    Math.round(Number(data.clientUpdatedAt) || createdAt)
+  );
+
+  const state: RoomState = {
+    roomCode: String(data.roomCode || fallbackCode).toUpperCase(),
+    mode,
+    connectionMode,
+    activeGame,
+    players: sanitizePlayersForCloud(rawPlayers, mode === 'couples' ? 2 : 8),
+    chatMessages: [],
+    compatibilityScore: Math.max(0, Math.min(100, Math.round(Number(data.compatibilityScore) || 84))),
+    compatibilitySamples: Math.max(0, Math.round(Number(data.compatibilitySamples) || 0)),
+    createdAt,
+    updatedAt,
+    quiz: gs.quiz as RoomState['quiz'],
+    tictactoe: gs.tictactoe as RoomState['tictactoe'],
+    wyr: gs.wyr as RoomState['wyr'],
+    tod: gs.tod as RoomState['tod'],
+    twotruths: gs.twotruths as RoomState['twotruths'],
+  };
+
+  const rawRx = data.lastReaction as FloatingReaction | null | undefined;
+  const lastReaction = rawRx && typeof rawRx === 'object' ? sanitizeReactionForCloud(rawRx) : null;
+
+  return { state, lastReaction };
 }
 
 export function getOrCreateLocalProfileId(): string {
@@ -306,58 +407,219 @@ export async function persistAchievementStats(
   }
 }
 
-export async function syncCloudRoomMembership(params: {
+// ==================== CROSS-DEVICE CLOUD ROOM SYNC (FIRESTORE) ====================
+
+export async function createCloudRoom(
+  room: RoomState,
+  hostProfileId: string
+): Promise<void> {
+  const code = room.roomCode.toUpperCase();
+  if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(hostProfileId)) return;
+
+  const path = `rooms/${code}`;
+  const maxMembers = room.mode === 'couples' ? 2 : 8;
+
+  try {
+    await setDoc(doc(db, 'rooms', code), {
+      roomCode: code,
+      hostId: hostProfileId,
+      mode: room.mode,
+      status: 'active',
+      connectionMode: room.connectionMode,
+      activeGame: room.activeGame,
+      memberIds: [hostProfileId],
+      players: sanitizePlayersForCloud(room.players, maxMembers),
+      compatibilityScore: Math.max(0, Math.min(100, Math.round(room.compatibilityScore))),
+      compatibilitySamples: Math.max(0, Math.round(room.compatibilitySamples)),
+      gameState: stripUndefined({
+        quiz: room.quiz,
+        tictactoe: room.tictactoe,
+        wyr: room.wyr,
+        tod: room.tod,
+        twotruths: room.twotruths,
+      }),
+      lastReaction: null,
+      clientUpdatedAt: Math.max(0, Math.round(room.updatedAt)),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function joinCloudRoom(params: {
   roomCode: string;
-  mode: GroupMode;
+  player: Player;
   profileId: string;
-}): Promise<string[]> {
-  const code = params.roomCode.toUpperCase();
+}): Promise<{ ok: true; state: RoomState } | { ok: false; error: string; status: number }> {
+  const code = params.roomCode.trim().toUpperCase();
   if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(params.profileId)) {
-    return [params.profileId];
+    return { ok: false, error: `Invalid room code "${code}".`, status: 400 };
   }
 
-  const roomPath = `rooms/${code}`;
   const roomRef = doc(db, 'rooms', code);
 
   try {
     const snap = await getDoc(roomRef);
-
     if (!snap.exists()) {
-      await setDoc(roomRef, {
-        roomCode: code,
-        hostId: params.profileId,
-        mode: params.mode,
-        status: 'active',
-        memberIds: [params.profileId],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return [params.profileId];
+      return {
+        ok: false,
+        error: `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`,
+        status: 404,
+      };
     }
 
     const data = snap.data();
-    const existingIds: string[] = Array.isArray(data.memberIds)
+    if (data.status !== 'active') {
+      return {
+        ok: false,
+        error: `Room "${code}" has already ended. Ask the host to create a new room.`,
+        status: 410,
+      };
+    }
+
+    const parsed = parseCloudRoomDoc(data, code);
+    if (!parsed) {
+      return {
+        ok: false,
+        error: `Room "${code}" could not be loaded. Ask the host to create a new room.`,
+        status: 500,
+      };
+    }
+
+    const maxMembers = parsed.state.mode === 'couples' ? 2 : 8;
+    const nextPlayers = [...parsed.state.players];
+    const alreadyIn = nextPlayers.some((p) => p.id === params.player.id);
+
+    if (!alreadyIn) {
+      const placeholderIdx = nextPlayers.findIndex(
+        (p) => p.id.startsWith('p-local-') && !p.isHost
+      );
+      if (placeholderIdx !== -1 && parsed.state.connectionMode === 'passplay') {
+        nextPlayers.splice(placeholderIdx, 1, params.player);
+      } else if (nextPlayers.length >= maxMembers) {
+        return {
+          ok: false,
+          error: `Room "${code}" is full (${maxMembers}/${maxMembers} players).`,
+          status: 409,
+        };
+      } else {
+        nextPlayers.push(params.player);
+      }
+    }
+
+    const existingMemberIds: string[] = Array.isArray(data.memberIds)
       ? data.memberIds.filter((u: unknown): u is string => typeof u === 'string')
       : [];
+    const nextMemberIds = existingMemberIds.includes(params.profileId)
+      ? existingMemberIds.slice(0, maxMembers)
+      : [...existingMemberIds, params.profileId].slice(0, maxMembers);
 
-    if (data.status !== 'active') {
-      return existingIds;
-    }
+    const nextConn: ConnectionMode =
+      parsed.state.connectionMode === 'passplay' ? 'webrtc' : parsed.state.connectionMode;
+    const nextUpdatedAt = Math.max(Date.now(), parsed.state.updatedAt + 1);
 
-    const maxMembers = data.mode === 'couples' ? 2 : 8;
-    if (!existingIds.includes(params.profileId) && existingIds.length < maxMembers) {
-      const nextIds = [...existingIds, params.profileId];
-      await updateDoc(roomRef, {
-        memberIds: nextIds,
-        updatedAt: serverTimestamp(),
-      });
-      return nextIds;
-    }
+    const sanitizedPlayers = sanitizePlayersForCloud(nextPlayers, maxMembers);
 
-    return existingIds;
+    await updateDoc(roomRef, {
+      connectionMode: nextConn,
+      memberIds: nextMemberIds,
+      players: sanitizedPlayers,
+      clientUpdatedAt: nextUpdatedAt,
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      ok: true,
+      state: {
+        ...parsed.state,
+        connectionMode: nextConn,
+        players: sanitizedPlayers,
+        updatedAt: nextUpdatedAt,
+      },
+    };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, roomPath);
+    console.warn('[BondBox Cloud Room] Join lookup failed:', error);
+    return {
+      ok: false,
+      error: 'Could not reach cloud room right now.',
+      status: 0,
+    };
   }
+}
+
+export async function publishCloudRoomState(room: RoomState): Promise<void> {
+  const code = room.roomCode.toUpperCase();
+  if (!ROOM_CODE_REGEX.test(code)) return;
+
+  const path = `rooms/${code}`;
+  const maxMembers = room.mode === 'couples' ? 2 : 8;
+
+  try {
+    await updateDoc(doc(db, 'rooms', code), {
+      connectionMode: room.connectionMode,
+      activeGame: room.activeGame,
+      players: sanitizePlayersForCloud(room.players, maxMembers),
+      compatibilityScore: Math.max(0, Math.min(100, Math.round(room.compatibilityScore))),
+      compatibilitySamples: Math.max(0, Math.round(room.compatibilitySamples)),
+      gameState: stripUndefined({
+        quiz: room.quiz,
+        tictactoe: room.tictactoe,
+        wyr: room.wyr,
+        tod: room.tod,
+        twotruths: room.twotruths,
+      }),
+      clientUpdatedAt: Math.max(0, Math.round(room.updatedAt)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function sendCloudReaction(
+  roomCode: string,
+  reaction: FloatingReaction
+): Promise<void> {
+  const code = roomCode.toUpperCase();
+  if (!ROOM_CODE_REGEX.test(code)) return;
+  try {
+    await updateDoc(doc(db, 'rooms', code), {
+      lastReaction: sanitizeReactionForCloud(reaction),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking for reactions
+  }
+}
+
+export function subscribeCloudRoom(
+  roomCode: string,
+  onRoomUpdate: (state: RoomState, lastReaction: FloatingReaction | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const code = roomCode.toUpperCase();
+  const roomPath = `rooms/${code}`;
+  return onSnapshot(
+    doc(db, 'rooms', code),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data.status !== 'active') return;
+      const parsed = parseCloudRoomDoc(data, code);
+      if (parsed) {
+        onRoomUpdate(parsed.state, parsed.lastReaction);
+      }
+    },
+    (error) => {
+      if (onError) {
+        onError(error);
+      } else {
+        handleFirestoreError(error, OperationType.GET, roomPath);
+      }
+    }
+  );
 }
 
 export function subscribeCloudChat(
@@ -438,6 +700,7 @@ export async function sendCloudChatMessage(params: {
 export async function leaveCloudRoom(params: {
   roomCode: string;
   profileId: string;
+  playerId?: string;
 }): Promise<void> {
   const code = params.roomCode.toUpperCase();
   if (!ROOM_CODE_REGEX.test(code) || !PROFILE_ID_REGEX.test(params.profileId)) return;
@@ -447,14 +710,26 @@ export async function leaveCloudRoom(params: {
     const snap = await getDoc(roomRef);
     if (!snap.exists()) return;
     const data = snap.data();
-    const ids: string[] = Array.isArray(data.memberIds) ? data.memberIds : [];
     if (data.status !== 'active') return;
 
-    const remaining = ids.filter((u) => u !== params.profileId);
-    if (remaining.length === 0) {
+    const maxMembers = data.mode === 'couples' ? 2 : 8;
+    const ids: string[] = Array.isArray(data.memberIds) ? data.memberIds : [];
+    const remainingIds = ids.filter((u) => u !== params.profileId);
+
+    const players: Player[] = Array.isArray(data.players) ? (data.players as Player[]) : [];
+    const remainingPlayers = params.playerId
+      ? players.filter((p) => p.id !== params.playerId)
+      : players;
+
+    if (remainingPlayers.length === 0 || remainingIds.length === 0) {
       await updateDoc(roomRef, { status: 'closed', updatedAt: serverTimestamp() });
-    } else if (remaining.length !== ids.length) {
-      await updateDoc(roomRef, { memberIds: remaining, updatedAt: serverTimestamp() });
+    } else {
+      await updateDoc(roomRef, {
+        memberIds: remainingIds,
+        players: sanitizePlayersForCloud(remainingPlayers, maxMembers),
+        clientUpdatedAt: Math.max(Date.now(), Number(data.clientUpdatedAt || 0) + 1),
+        updatedAt: serverTimestamp(),
+      });
     }
   } catch {
     // Non-blocking cleanup on room exit

@@ -33,6 +33,15 @@ service cloud.firestore {
       return mode is string && (mode == 'couples' || mode == 'friends');
     }
 
+    function isValidConnectionMode(cm) {
+      return cm is string && (cm == 'passplay' || cm == 'local' || cm == 'webrtc');
+    }
+
+    function isValidGameId(g) {
+      return g is string
+        && (g == 'hub' || g == 'quiz' || g == 'tictactoe' || g == 'wyr' || g == 'tod' || g == 'twotruths');
+    }
+
     function isBoundedIdList(listVal, maxLen) {
       return listVal is list
         && listVal.size() >= 1
@@ -40,6 +49,18 @@ service cloud.firestore {
         && listVal[0] is string
         && listVal[0].size() >= 1
         && listVal[0].size() <= 64;
+    }
+
+    function isBoundedPlayerList(listVal, maxLen) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= maxLen
+        && listVal[0] is map
+        && listVal[0].keys().hasAll(['id', 'name', 'avatar', 'score', 'isHost', 'joinedAt'])
+        && listVal[0].keys().hasOnly(['id', 'name', 'avatar', 'score', 'isHost', 'joinedAt'])
+        && listVal[0].id is string && listVal[0].id.size() >= 1 && listVal[0].id.size() <= 64
+        && listVal[0].name is string && listVal[0].name.size() >= 1 && listVal[0].name.size() <= 30
+        && listVal[0].avatar is string && listVal[0].avatar.size() >= 1 && listVal[0].avatar.size() <= 12;
     }
 
     function isValidAchievementList(listVal) {
@@ -69,6 +90,29 @@ service cloud.firestore {
 
     function isNonNegStat(val, maxVal) {
       return val is int && val >= 0 && val <= maxVal;
+    }
+
+    function isValidGameStateMap(gs) {
+      return gs is map
+        && gs.keys().hasAll(['quiz', 'tictactoe', 'wyr', 'tod', 'twotruths'])
+        && gs.keys().hasOnly(['quiz', 'tictactoe', 'wyr', 'tod', 'twotruths'])
+        && gs.quiz is map
+        && gs.tictactoe is map
+        && gs.wyr is map
+        && gs.tod is map
+        && gs.twotruths is map;
+    }
+
+    function isValidReaction(rx) {
+      return rx == null
+        || (
+          rx is map
+          && rx.keys().hasAll(['id', 'emoji', 'senderName', 'x', 'driftX', 'createdAt'])
+          && rx.keys().hasOnly(['id', 'emoji', 'senderName', 'x', 'driftX', 'createdAt'])
+          && rx.id is string && rx.id.size() >= 1 && rx.id.size() <= 64
+          && rx.emoji is string && rx.emoji.size() >= 1 && rx.emoji.size() <= 12
+          && rx.senderName is string && rx.senderName.size() >= 1 && rx.senderName.size() <= 30
+        );
     }
 
     // ==================== VALIDATION BLUEPRINTS ====================
@@ -132,7 +176,15 @@ service cloud.firestore {
           'hostId',
           'mode',
           'status',
+          'connectionMode',
+          'activeGame',
           'memberIds',
+          'players',
+          'compatibilityScore',
+          'compatibilitySamples',
+          'gameState',
+          'lastReaction',
+          'clientUpdatedAt',
           'createdAt',
           'updatedAt'
         ])
@@ -141,7 +193,15 @@ service cloud.firestore {
           'hostId',
           'mode',
           'status',
+          'connectionMode',
+          'activeGame',
           'memberIds',
+          'players',
+          'compatibilityScore',
+          'compatibilitySamples',
+          'gameState',
+          'lastReaction',
+          'clientUpdatedAt',
           'createdAt',
           'updatedAt'
         ])
@@ -149,7 +209,15 @@ service cloud.firestore {
         && data.hostId is string && isValidProfileId(data.hostId)
         && isValidMode(data.mode)
         && data.status is string && (data.status == 'active' || data.status == 'closed')
+        && isValidConnectionMode(data.connectionMode)
+        && isValidGameId(data.activeGame)
         && isBoundedIdList(data.memberIds, maxMembers)
+        && isBoundedPlayerList(data.players, maxMembers)
+        && isNonNegStat(data.compatibilityScore, 100)
+        && isNonNegStat(data.compatibilitySamples, 100000)
+        && isValidGameStateMap(data.gameState)
+        && isValidReaction(data.lastReaction)
+        && data.clientUpdatedAt is int && data.clientUpdatedAt >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -272,20 +340,21 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
           ||
-          // Action 2: Join room (add 1 member)
+          // Action 2: Live multiplayer lobby, game state, & reaction sync
           (
             incoming().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
-            && incoming().memberIds.size() == existing().memberIds.size() + 1
-            && incoming().memberIds.hasAll(existing().memberIds)
-          )
-          ||
-          // Action 3: Leave room (remove 1 member)
-          (
-            incoming().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt'])
-            && incoming().memberIds.size() == existing().memberIds.size() - 1
-            && existing().memberIds.hasAll(incoming().memberIds)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'connectionMode',
+              'activeGame',
+              'memberIds',
+              'players',
+              'compatibilityScore',
+              'compatibilitySamples',
+              'gameState',
+              'lastReaction',
+              'clientUpdatedAt',
+              'updatedAt'
+            ])
           )
         );
 

@@ -96,7 +96,7 @@
     },
     "ChatRoom": {
       "title": "ChatRoom",
-      "description": "Live BondBox multiplayer room anchor coordinating members by room code for real-time chat.",
+      "description": "Live BondBox multiplayer room coordinating lobby players, game state, reactions, and real-time chat across devices by room code.",
       "type": "object",
       "properties": {
         "roomCode": {
@@ -111,7 +111,7 @@
           "minLength": 24,
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Profile ID of the player who opened the cloud chat room."
+          "description": "Profile ID of the player who created the room."
         },
         "mode": {
           "type": "string",
@@ -123,9 +123,43 @@
           "enum": ["active", "closed"],
           "description": "Lifecycle status of the room; closed is terminal."
         },
+        "connectionMode": {
+          "type": "string",
+          "enum": ["passplay", "local", "webrtc"],
+          "description": "Active play/connection mode for the room."
+        },
+        "activeGame": {
+          "type": "string",
+          "enum": ["hub", "quiz", "tictactoe", "wyr", "tod", "twotruths"],
+          "description": "Currently open game screen or lobby hub."
+        },
         "memberIds": {
           "type": "array",
           "description": "Strictly bounded array (1-8) of current member profile IDs."
+        },
+        "players": {
+          "type": "array",
+          "description": "Strictly bounded array (1-8) of native Player objects currently in the lobby."
+        },
+        "compatibilityScore": {
+          "type": "integer",
+          "description": "Couples mode rolling sync score (0-100)."
+        },
+        "compatibilitySamples": {
+          "type": "integer",
+          "description": "Number of rounds contributing to compatibility score."
+        },
+        "gameState": {
+          "type": "object",
+          "description": "Native map storing live synchronized state for quiz, tictactoe, wyr, tod, and twotruths."
+        },
+        "lastReaction": {
+          "type": "object",
+          "description": "Nullable map representing the most recent floating emoji reaction."
+        },
+        "clientUpdatedAt": {
+          "type": "integer",
+          "description": "Monotonic client epoch milliseconds timestamp for state ordering."
         },
         "createdAt": {
           "type": "string",
@@ -143,7 +177,15 @@
         "hostId",
         "mode",
         "status",
+        "connectionMode",
+        "activeGame",
         "memberIds",
+        "players",
+        "compatibilityScore",
+        "compatibilitySamples",
+        "gameState",
+        "lastReaction",
+        "clientUpdatedAt",
         "createdAt",
         "updatedAt"
       ]

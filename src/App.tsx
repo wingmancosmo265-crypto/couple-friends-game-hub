@@ -20,14 +20,18 @@ import {
   type AchievementDefinition,
 } from './data/achievements';
 import {
+  createCloudRoom,
   getOrCreateLocalProfileId,
+  joinCloudRoom,
   leaveCloudRoom,
   loadOrCreatePlayerProfile,
   persistAchievementStats,
+  publishCloudRoomState,
   readCachedProfile,
   sendCloudChatMessage,
+  sendCloudReaction,
   subscribeCloudChat,
-  syncCloudRoomMembership,
+  subscribeCloudRoom,
   updatePlayerProfilePreferences,
   writeCachedProfile,
 } from './lib/firebase';
@@ -87,6 +91,7 @@ export default function App() {
   const [isHost, setIsHost] = useState<boolean>(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [joiningRoom, setJoiningRoom] = useState<boolean>(false);
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
@@ -99,8 +104,12 @@ export default function App() {
   const syncRef = useRef<RoomSyncManager | null>(null);
   const chatOpenRef = useRef<boolean>(false);
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const seenReactionIdsRef = useRef<Set<string>>(new Set());
   const userProfileRef = useRef<UserProfileData>(userProfile);
   const persistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const roomCloudChainRef = useRef<Promise<void>>(Promise.resolve());
+  const latestRoomUpdatedAtRef = useRef<number>(0);
+  const lastQueuedCloudPublishRef = useRef<number>(0);
   const prevRoomRosterRef = useRef<{ roomCode: string; players: Player[] } | null>(null);
 
   // Idempotent game milestone trackers
@@ -428,7 +437,7 @@ export default function App() {
     });
   }, [room, localPlayerId, recordMilestone]);
 
-  // Cloud Firestore real-time room chat subscription when inside a room (no login required)
+  // Cloud Firestore real-time room state, reactions & chat subscriptions across devices
   useEffect(() => {
     if (!room?.roomCode) {
       setCloudMessages([]);
@@ -436,21 +445,62 @@ export default function App() {
       return;
     }
 
+    const activeCode = room.roomCode;
     let cancelled = false;
+    let unsubRoom: (() => void) | null = null;
     let unsubChat: (() => void) | null = null;
 
     (async () => {
       try {
-        await syncCloudRoomMembership({
-          roomCode: room.roomCode,
-          mode: room.mode,
-          profileId,
-        });
+        // Ensure initial room creation write settles before subscribing
+        await roomCloudChainRef.current.catch(() => {});
         if (cancelled) return;
+
+        unsubRoom = subscribeCloudRoom(
+          activeCode,
+          (cloudState, lastReaction) => {
+            if (cancelled) return;
+
+            setRoom((prev) => {
+              if (!prev || prev.roomCode !== cloudState.roomCode) return prev;
+              if (cloudState.updatedAt < prev.updatedAt) return prev;
+              if (
+                cloudState.updatedAt === prev.updatedAt &&
+                prev.players.length === cloudState.players.length &&
+                prev.activeGame === cloudState.activeGame
+              ) {
+                return prev;
+              }
+              latestRoomUpdatedAtRef.current = Math.max(
+                latestRoomUpdatedAtRef.current,
+                cloudState.updatedAt
+              );
+              return {
+                ...cloudState,
+                chatMessages: prev.chatMessages ?? [],
+              };
+            });
+            setHomeMode(cloudState.mode);
+
+            if (
+              lastReaction &&
+              !seenReactionIdsRef.current.has(lastReaction.id) &&
+              Date.now() - lastReaction.createdAt < 6000
+            ) {
+              seenReactionIdsRef.current.add(lastReaction.id);
+              sfx.reaction();
+              setReactions((prev) => [...prev.slice(-18), lastReaction]);
+            }
+          },
+          (err) => {
+            console.warn('[BondBox Cloud Room] Live room subscription fallback:', err);
+          }
+        );
+
         setCloudChatConnected(true);
 
         unsubChat = subscribeCloudChat(
-          room.roomCode,
+          activeCode,
           (incomingCloud) => {
             if (cancelled) return;
             let newForeignCount = 0;
@@ -473,13 +523,14 @@ export default function App() {
           }
         );
       } catch (err) {
-        console.warn('[BondBox Cloud Chat] Falling back to local room chat:', err);
+        console.warn('[BondBox Cloud Sync] Falling back to local room sync:', err);
         if (!cancelled) setCloudChatConnected(false);
       }
     })();
 
     return () => {
       cancelled = true;
+      unsubRoom?.();
       unsubChat?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -560,14 +611,23 @@ export default function App() {
         initialState: params.initialState,
         callbacks: {
           onState: (incoming) => {
-            setRoom({
+            if (incoming.updatedAt < latestRoomUpdatedAtRef.current) return;
+            latestRoomUpdatedAtRef.current = Math.max(
+              latestRoomUpdatedAtRef.current,
+              incoming.updatedAt
+            );
+            setRoom((prev) => ({
               ...incoming,
-              chatMessages: Array.isArray(incoming.chatMessages) ? incoming.chatMessages : [],
-            });
+              chatMessages: Array.isArray(incoming.chatMessages)
+                ? incoming.chatMessages
+                : prev?.chatMessages ?? [],
+            }));
             setHomeMode(incoming.mode);
             setJoinError(null);
           },
           onReaction: (reaction) => {
+            if (seenReactionIdsRef.current.has(reaction.id)) return;
+            seenReactionIdsRef.current.add(reaction.id);
             sfx.reaction();
             spawnReactionLocally(reaction);
           },
@@ -593,14 +653,32 @@ export default function App() {
     [appendLocalChatMessage, spawnReactionLocally, teardownSync]
   );
 
-  const updateRoom = useCallback((updater: (prev: RoomState) => RoomState) => {
-    setRoom((prev) => {
-      if (!prev) return prev;
-      const next = { ...updater(prev), updatedAt: Date.now() };
-      syncRef.current?.publishState(next);
-      return next;
-    });
+  const queueCloudRoomPublish = useCallback((next: RoomState) => {
+    if (lastQueuedCloudPublishRef.current === next.updatedAt) return;
+    lastQueuedCloudPublishRef.current = next.updatedAt;
+    roomCloudChainRef.current = roomCloudChainRef.current
+      .catch(() => {})
+      .then(() =>
+        publishCloudRoomState(next).catch((err) => {
+          console.warn('[BondBox Cloud Room] State publish failed:', err);
+        })
+      );
   }, []);
+
+  const updateRoom = useCallback(
+    (updater: (prev: RoomState) => RoomState) => {
+      setRoom((prev) => {
+        if (!prev) return prev;
+        const nextUpdatedAt = Math.max(Date.now(), prev.updatedAt + 1);
+        const next: RoomState = { ...updater(prev), updatedAt: nextUpdatedAt };
+        latestRoomUpdatedAtRef.current = Math.max(latestRoomUpdatedAtRef.current, nextUpdatedAt);
+        syncRef.current?.publishState(next);
+        queueCloudRoomPublish(next);
+        return next;
+      });
+    },
+    [queueCloudRoomPublish]
+  );
 
   const handleSaveProfile = async (updates: {
     displayName: string;
@@ -665,6 +743,9 @@ export default function App() {
     });
 
     seenMsgIdsRef.current.clear();
+    seenReactionIdsRef.current.clear();
+    latestRoomUpdatedAtRef.current = initialState.updatedAt;
+    lastQueuedCloudPublishRef.current = initialState.updatedAt;
     resetRoomTrackers(0);
     setUnreadChatCount(0);
     setChatOpen(false);
@@ -673,6 +754,15 @@ export default function App() {
     setIsHost(true);
     setHomeMode(mode);
     setRoom(initialState);
+
+    // Publish room to Firebase Firestore immediately so remote devices can find it by code
+    roomCloudChainRef.current = roomCloudChainRef.current
+      .catch(() => {})
+      .then(() =>
+        createCloudRoom(initialState, profileId).catch((err) => {
+          console.warn('[BondBox Cloud Room] Initial cloud room creation failed:', err);
+        })
+      );
 
     attachSync({
       roomCode: code,
@@ -695,116 +785,179 @@ export default function App() {
     avatar: string;
     connectionMode: ConnectionMode;
   }) => {
-    const code = roomCode.trim().toUpperCase();
-    const playerId = createPlayerId();
-    const joiningPlayer: Player = {
-      id: playerId,
-      name: nickname,
-      avatar,
-      score: 0,
-      isHost: false,
-      joinedAt: Date.now(),
-    };
+    if (joiningRoom) return;
+    setJoiningRoom(true);
 
-    seenMsgIdsRef.current.clear();
-    setUnreadChatCount(0);
-    setChatOpen(false);
-
-    // 1. Try server room relay first so cross-device, incognito, and multi-tab joins all stay authoritative
-    const serverJoin = await joinRoomViaServer(code, joiningPlayer);
-    if (serverJoin.ok) {
-      const syncedRoom: RoomState = {
-        ...serverJoin.state,
-        chatMessages: Array.isArray(serverJoin.state.chatMessages)
-          ? serverJoin.state.chatMessages
-          : [],
+    try {
+      const code = roomCode.trim().toUpperCase();
+      const playerId = createPlayerId();
+      const joiningPlayer: Player = {
+        id: playerId,
+        name: nickname,
+        avatar,
+        score: 0,
+        isHost: false,
+        joinedAt: Date.now(),
       };
-      const resolvedConn: ConnectionMode =
-        connectionMode === 'webrtc' || syncedRoom.connectionMode === 'webrtc' ? 'webrtc' : 'local';
 
-      resetRoomTrackers(syncedRoom.tod.completedCount);
-      setJoinError(null);
-      setLocalPlayerId(playerId);
-      setIsHost(false);
-      setHomeMode(syncedRoom.mode);
-      setRoom({ ...syncedRoom, connectionMode: resolvedConn });
+      seenMsgIdsRef.current.clear();
+      seenReactionIdsRef.current.clear();
+      setUnreadChatCount(0);
+      setChatOpen(false);
 
-      attachSync({
+      // 1. Primary: Firebase Firestore shared room lookup so any two devices find the room reliably
+      const cloudJoin = await joinCloudRoom({
         roomCode: code,
-        playerId,
-        host: false,
-        connectionMode: resolvedConn,
-        initialState: { ...syncedRoom, connectionMode: resolvedConn },
-        joiningPlayer,
+        player: joiningPlayer,
+        profileId,
       });
-      syncRef.current?.publishState({ ...syncedRoom, connectionMode: resolvedConn });
-      return;
-    }
 
-    // If the server explicitly said the room is full, show that exact error immediately
-    if (serverJoin.status === 409) {
-      setJoinError(serverJoin.error);
-      return;
-    }
+      if (cloudJoin.ok) {
+        const resolvedConn: ConnectionMode =
+          connectionMode === 'webrtc' || cloudJoin.state.connectionMode === 'webrtc'
+            ? 'webrtc'
+            : 'local';
+        const syncedRoom: RoomState = {
+          ...cloudJoin.state,
+          connectionMode: resolvedConn,
+          chatMessages: [],
+        };
 
-    // 2. Fallback to same-browser localStorage cache
-    const cached = loadRoomFromStorage(code);
-    if (cached) {
-      const maxPlayers = cached.mode === 'couples' ? 2 : 8;
-      const nextPlayers = [...cached.players];
-      const placeholderIdx = nextPlayers.findIndex(isSyntheticLocalPlayer);
+        latestRoomUpdatedAtRef.current = syncedRoom.updatedAt;
+        lastQueuedCloudPublishRef.current = syncedRoom.updatedAt;
+        resetRoomTrackers(syncedRoom.tod.completedCount);
+        setJoinError(null);
+        setLocalPlayerId(playerId);
+        setIsHost(false);
+        setHomeMode(syncedRoom.mode);
+        setRoom(syncedRoom);
 
-      if (placeholderIdx !== -1 && cached.connectionMode === 'passplay') {
-        nextPlayers.splice(placeholderIdx, 1, joiningPlayer);
-      } else if (nextPlayers.length >= maxPlayers) {
-        setJoinError(`Room "${code}" is full (${maxPlayers}/${maxPlayers} players).`);
+        attachSync({
+          roomCode: code,
+          playerId,
+          host: false,
+          connectionMode: resolvedConn,
+          initialState: syncedRoom,
+          joiningPlayer,
+        });
+        syncRef.current?.publishState(syncedRoom);
         return;
-      } else {
-        nextPlayers.push(joiningPlayer);
       }
 
-      const resolvedConn: ConnectionMode =
-        connectionMode === 'webrtc' ? 'webrtc' : 'local';
-      const updated: RoomState = {
-        ...cached,
-        chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
-        connectionMode: resolvedConn,
-        players: nextPlayers,
-        updatedAt: Date.now(),
-      };
+      if (cloudJoin.status === 409 || cloudJoin.status === 410) {
+        setJoinError(cloudJoin.error);
+        return;
+      }
 
-      resetRoomTrackers(updated.tod.completedCount);
-      setJoinError(null);
-      setLocalPlayerId(playerId);
-      setIsHost(false);
-      setHomeMode(updated.mode);
-      setRoom(updated);
+      // 2. Fallback: Express server room relay (same Cloud Run instance)
+      const serverJoin = await joinRoomViaServer(code, joiningPlayer);
+      if (serverJoin.ok) {
+        const syncedRoom: RoomState = {
+          ...serverJoin.state,
+          chatMessages: Array.isArray(serverJoin.state.chatMessages)
+            ? serverJoin.state.chatMessages
+            : [],
+        };
+        const resolvedConn: ConnectionMode =
+          connectionMode === 'webrtc' || syncedRoom.connectionMode === 'webrtc' ? 'webrtc' : 'local';
+        const nextRoom = { ...syncedRoom, connectionMode: resolvedConn };
 
-      attachSync({
-        roomCode: code,
-        playerId,
-        host: false,
-        connectionMode: resolvedConn,
-        initialState: updated,
-        joiningPlayer,
-      });
-      syncRef.current?.publishState(updated);
-      return;
+        latestRoomUpdatedAtRef.current = nextRoom.updatedAt;
+        lastQueuedCloudPublishRef.current = nextRoom.updatedAt;
+        resetRoomTrackers(nextRoom.tod.completedCount);
+        setJoinError(null);
+        setLocalPlayerId(playerId);
+        setIsHost(false);
+        setHomeMode(nextRoom.mode);
+        setRoom(nextRoom);
+
+        attachSync({
+          roomCode: code,
+          playerId,
+          host: false,
+          connectionMode: resolvedConn,
+          initialState: nextRoom,
+          joiningPlayer,
+        });
+        syncRef.current?.publishState(nextRoom);
+        return;
+      }
+
+      if (serverJoin.status === 409) {
+        setJoinError(serverJoin.error);
+        return;
+      }
+
+      // 3. Fallback: same-browser localStorage cache
+      const cached = loadRoomFromStorage(code);
+      if (cached) {
+        const maxPlayers = cached.mode === 'couples' ? 2 : 8;
+        const nextPlayers = [...cached.players];
+        const placeholderIdx = nextPlayers.findIndex(isSyntheticLocalPlayer);
+
+        if (placeholderIdx !== -1 && cached.connectionMode === 'passplay') {
+          nextPlayers.splice(placeholderIdx, 1, joiningPlayer);
+        } else if (nextPlayers.length >= maxPlayers) {
+          setJoinError(`Room "${code}" is full (${maxPlayers}/${maxPlayers} players).`);
+          return;
+        } else {
+          nextPlayers.push(joiningPlayer);
+        }
+
+        const resolvedConn: ConnectionMode =
+          connectionMode === 'webrtc' ? 'webrtc' : 'local';
+        const updated: RoomState = {
+          ...cached,
+          chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
+          connectionMode: resolvedConn,
+          players: nextPlayers,
+          updatedAt: Math.max(Date.now(), cached.updatedAt + 1),
+        };
+
+        latestRoomUpdatedAtRef.current = updated.updatedAt;
+        lastQueuedCloudPublishRef.current = updated.updatedAt;
+        resetRoomTrackers(updated.tod.completedCount);
+        setJoinError(null);
+        setLocalPlayerId(playerId);
+        setIsHost(false);
+        setHomeMode(updated.mode);
+        setRoom(updated);
+
+        attachSync({
+          roomCode: code,
+          playerId,
+          host: false,
+          connectionMode: resolvedConn,
+          initialState: updated,
+          joiningPlayer,
+        });
+        syncRef.current?.publishState(updated);
+        return;
+      }
+
+      setJoinError(
+        `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`
+      );
+    } finally {
+      setJoiningRoom(false);
     }
-
-    setJoinError(
-      `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`
-    );
   };
 
   const handleLeaveRoom = async () => {
     if (room) {
       syncRef.current?.announceLeave(localPlayerId);
-      leaveCloudRoom({ roomCode: room.roomCode, profileId }).catch(() => {});
+      leaveCloudRoom({
+        roomCode: room.roomCode,
+        profileId,
+        playerId: localPlayerId,
+      }).catch(() => {});
     }
 
     teardownSync();
     resetRoomTrackers(0);
+    latestRoomUpdatedAtRef.current = 0;
+    lastQueuedCloudPublishRef.current = 0;
+    seenReactionIdsRef.current.clear();
     setChatOpen(false);
     setUnreadChatCount(0);
     setCloudMessages([]);
@@ -842,8 +995,10 @@ export default function App() {
       driftX: Math.round((Math.random() - 0.5) * 60),
       createdAt: Date.now(),
     };
+    seenReactionIdsRef.current.add(reaction.id);
     spawnReactionLocally(reaction);
     syncRef.current?.sendReaction(reaction);
+    sendCloudReaction(room.roomCode, reaction).catch(() => {});
   };
 
   const handleSendChatMessage = ({
@@ -869,11 +1024,7 @@ export default function App() {
       source: cloudChatConnected ? 'cloud' : 'local',
     };
 
-    seenMsgIdsRef.current.add(messageId);
-    updateRoom((prev) => ({
-      ...prev,
-      chatMessages: [...(prev.chatMessages ?? []).slice(-99), item],
-    }));
+    appendLocalChatMessage(item, false);
     syncRef.current?.sendChatMessage(item);
 
     // Track live chat milestone
@@ -919,13 +1070,15 @@ export default function App() {
       }
     }
 
+    const nextUpdatedAt = Math.max(Date.now(), room.updatedAt + 1);
     const nextRoom: RoomState = {
       ...room,
       connectionMode: nextConn,
       players: nextPlayers,
-      updatedAt: Date.now(),
+      updatedAt: nextUpdatedAt,
     };
 
+    latestRoomUpdatedAtRef.current = nextUpdatedAt;
     setRoom(nextRoom);
     attachSync({
       roomCode: nextRoom.roomCode,
@@ -935,6 +1088,7 @@ export default function App() {
       initialState: nextRoom,
     });
     syncRef.current?.publishState(nextRoom);
+    queueCloudRoomPublish(nextRoom);
   };
 
   const handleAddLocalPlayer = (name: string, avatar: string) => {
@@ -1139,6 +1293,7 @@ export default function App() {
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
           joinError={joinError}
+          joiningRoom={joiningRoom}
           onClearJoinError={() => setJoinError(null)}
           userProfile={userProfile}
           onOpenProfileModal={() => setProfileModalOpen(true)}

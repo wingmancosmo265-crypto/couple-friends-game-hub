@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Globe,
   Heart,
+  Loader2,
   MonitorSmartphone,
   Smartphone,
   Users,
@@ -31,6 +32,7 @@ interface HomeScreenProps {
     connectionMode: ConnectionMode;
   }) => void;
   joinError: string | null;
+  joiningRoom?: boolean;
   onClearJoinError: () => void;
   userProfile: UserProfileData;
   onOpenProfileModal: () => void;
@@ -42,6 +44,7 @@ export function HomeScreen({
   onCreateRoom,
   onJoinRoom,
   joinError,
+  joiningRoom = false,
   onClearJoinError,
   userProfile,
   onOpenProfileModal,
@@ -53,7 +56,7 @@ export function HomeScreen({
   const [avatar, setAvatar] = useState(userProfile.avatar);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>('passplay');
   const [joinCode, setJoinCode] = useState('');
-  const [joinTransport, setJoinTransport] = useState<'local' | 'webrtc'>('local');
+  const [joinTransport, setJoinTransport] = useState<'local' | 'webrtc'>('webrtc');
   const [couplesImgFailed, setCouplesImgFailed] = useState(false);
   const [friendsImgFailed, setFriendsImgFailed] = useState(false);
 
@@ -507,15 +510,24 @@ export function HomeScreen({
 
             <button
               type="submit"
-              disabled={actionTab === 'join' && joinCode.trim().length < 4}
+              disabled={actionTab === 'join' && (joinCode.trim().length < 4 || joiningRoom)}
               className={`w-full min-h-[50px] px-6 rounded-xl font-semibold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${theme.primaryBtn}`}
             >
-              <span>
-                {actionTab === 'create'
-                  ? `Create ${selectedMode === 'couples' ? 'Couples' : 'Friends'} Room`
-                  : 'Join Game Room'}
-              </span>
-              <ArrowRight className="w-4 h-4 shrink-0" />
+              {actionTab === 'join' && joiningRoom ? (
+                <>
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                  <span>Joining Room...</span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    {actionTab === 'create'
+                      ? `Create ${selectedMode === 'couples' ? 'Couples' : 'Friends'} Room`
+                      : 'Join Game Room'}
+                  </span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </>
+              )}
             </button>
           </form>
         </section>
