@@ -1,0 +1,6 @@
+{
+  "name": "BondBox",
+  "description": "Mobile-first online multiplayer party game box for Couples and Friends with room codes, custom AI quizzes, Infinite Tic-Tac-Toe, Would You Rather, Truth or Dare, and Two Truths & a Lie.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

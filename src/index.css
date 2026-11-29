@@ -1,0 +1,83 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* 3D Card Flip utilities for Truth or Dare & Reveals */
+.perspective-1000 {
+  perspective: 1000px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+.backface-hidden {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.rotate-y-180 {
+  transform: rotateY(180deg);
+}
+
+/* Floating Emoji Reaction Animation (compositor-only transform + opacity) */
+@keyframes floatReaction {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.6);
+  }
+  15% {
+    opacity: 1;
+    transform: translate3d(0, -18px, 0) scale(1.15);
+  }
+  75% {
+    opacity: 0.95;
+    transform: translate3d(var(--drift-x, 12px), -140px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--drift-x, 12px) * 1.4), -210px, 0) scale(0.85);
+  }
+}
+
+.animate-float-reaction {
+  animation: floatReaction 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes softPulseMark {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+}
+
+.animate-fading-mark {
+  animation: softPulseMark 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-reaction,
+  .animate-fading-mark {
+    animation: none;
+  }
+}
