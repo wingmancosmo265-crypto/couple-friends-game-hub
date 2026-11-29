@@ -3,6 +3,7 @@ import { Moon, Sun, Volume2, VolumeX } from 'lucide-react';
 import { AchievementToast } from './components/AchievementToast';
 import { FloatingReactionsOverlay } from './components/FloatingReactionsOverlay';
 import { HomeScreen } from './components/HomeScreen';
+import { PlayerJoinToast, type PlayerActivityNotice } from './components/PlayerJoinToast';
 import { ProfileModal } from './components/ProfileModal';
 import { RoomChatDrawer } from './components/RoomChatDrawer';
 import { PersistentRoomBar, RoomHub } from './components/RoomHub';
@@ -33,6 +34,8 @@ import {
 import {
   createInitialRoomState,
   generateRoomCode,
+  isSyntheticLocalPlayer,
+  joinRoomViaServer,
   loadRoomFromStorage,
   RoomSyncManager,
 } from './lib/roomSync';
@@ -76,6 +79,7 @@ export default function App() {
   const [profileCloudSynced, setProfileCloudSynced] = useState<boolean>(false);
   const [profileModalOpen, setProfileModalOpen] = useState<boolean>(false);
   const [toastQueue, setToastQueue] = useState<AchievementDefinition[]>([]);
+  const [playerNotices, setPlayerNotices] = useState<PlayerActivityNotice[]>([]);
 
   // Room & Multiplayer state
   const [room, setRoom] = useState<RoomState | null>(null);
@@ -97,6 +101,7 @@ export default function App() {
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
   const userProfileRef = useRef<UserProfileData>(userProfile);
   const persistChainRef = useRef<Promise<void>>(Promise.resolve());
+  const prevRoomRosterRef = useRef<{ roomCode: string; players: Player[] } | null>(null);
 
   // Idempotent game milestone trackers
   const recordedQuizKeyRef = useRef<string>('');
@@ -108,6 +113,105 @@ export default function App() {
   useEffect(() => {
     userProfileRef.current = userProfile;
   }, [userProfile]);
+
+  // Desktop keyboard shortcuts: 't' toggles theme, 'm' toggles sound mute/unmute
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 't') {
+        e.preventDefault();
+        sfx.click();
+        setDarkMode((d) => !d);
+      } else if (key === 'm') {
+        e.preventDefault();
+        setMuted((prev) => {
+          const next = !prev;
+          setSoundMuted(next);
+          if (!next) sfx.click();
+          return next;
+        });
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Track players joining or leaving the active room and announce their names
+  useEffect(() => {
+    if (!room) {
+      prevRoomRosterRef.current = null;
+      setPlayerNotices([]);
+      return;
+    }
+
+    const prev = prevRoomRosterRef.current;
+    if (!prev || prev.roomCode !== room.roomCode) {
+      prevRoomRosterRef.current = {
+        roomCode: room.roomCode,
+        players: room.players,
+      };
+      return;
+    }
+
+    const prevIds = new Set(prev.players.map((p) => p.id));
+    const currIds = new Set(room.players.map((p) => p.id));
+
+    const joined = room.players.filter(
+      (p) => !prevIds.has(p.id) && p.id !== localPlayerId
+    );
+    const left = prev.players.filter(
+      (p) => !currIds.has(p.id) && p.id !== localPlayerId && !isSyntheticLocalPlayer(p)
+    );
+
+    prevRoomRosterRef.current = {
+      roomCode: room.roomCode,
+      players: room.players,
+    };
+
+    if (joined.length === 0 && left.length === 0) return;
+
+    const newNotices: PlayerActivityNotice[] = [
+      ...joined.map((p) => ({
+        id: `join-${p.id}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        playerName: p.name,
+        playerAvatar: p.avatar,
+        kind: 'joined' as const,
+      })),
+      ...left.map((p) => ({
+        id: `left-${p.id}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        playerName: p.name,
+        playerAvatar: p.avatar,
+        kind: 'left' as const,
+      })),
+    ];
+
+    if (joined.length > 0) {
+      sfx.join();
+    }
+
+    setPlayerNotices((curr) => [...curr.slice(-4), ...newNotices]);
+
+    for (const notice of newNotices) {
+      window.setTimeout(() => {
+        setPlayerNotices((curr) => curr.filter((n) => n.id !== notice.id));
+      }, 4200);
+    }
+  }, [room, localPlayerId]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -580,7 +684,7 @@ export default function App() {
     syncRef.current?.publishState(initialState);
   };
 
-  const handleJoinRoom = ({
+  const handleJoinRoom = async ({
     roomCode,
     nickname,
     avatar,
@@ -606,27 +710,66 @@ export default function App() {
     setUnreadChatCount(0);
     setChatOpen(false);
 
+    // 1. Try server room relay first so cross-device, incognito, and multi-tab joins all stay authoritative
+    const serverJoin = await joinRoomViaServer(code, joiningPlayer);
+    if (serverJoin.ok) {
+      const syncedRoom: RoomState = {
+        ...serverJoin.state,
+        chatMessages: Array.isArray(serverJoin.state.chatMessages)
+          ? serverJoin.state.chatMessages
+          : [],
+      };
+      const resolvedConn: ConnectionMode =
+        connectionMode === 'webrtc' || syncedRoom.connectionMode === 'webrtc' ? 'webrtc' : 'local';
+
+      resetRoomTrackers(syncedRoom.tod.completedCount);
+      setJoinError(null);
+      setLocalPlayerId(playerId);
+      setIsHost(false);
+      setHomeMode(syncedRoom.mode);
+      setRoom({ ...syncedRoom, connectionMode: resolvedConn });
+
+      attachSync({
+        roomCode: code,
+        playerId,
+        host: false,
+        connectionMode: resolvedConn,
+        initialState: { ...syncedRoom, connectionMode: resolvedConn },
+        joiningPlayer,
+      });
+      syncRef.current?.publishState({ ...syncedRoom, connectionMode: resolvedConn });
+      return;
+    }
+
+    // If the server explicitly said the room is full, show that exact error immediately
+    if (serverJoin.status === 409) {
+      setJoinError(serverJoin.error);
+      return;
+    }
+
+    // 2. Fallback to same-browser localStorage cache
     const cached = loadRoomFromStorage(code);
-
-    if (connectionMode === 'local') {
-      if (!cached) {
-        setJoinError(
-          `Room "${code}" wasn’t found in this browser. Create the room in another tab first, or switch to Cross-Device (WebRTC).`
-        );
-        return;
-      }
-
+    if (cached) {
       const maxPlayers = cached.mode === 'couples' ? 2 : 8;
-      if (cached.players.length >= maxPlayers) {
+      const nextPlayers = [...cached.players];
+      const placeholderIdx = nextPlayers.findIndex(isSyntheticLocalPlayer);
+
+      if (placeholderIdx !== -1 && cached.connectionMode === 'passplay') {
+        nextPlayers.splice(placeholderIdx, 1, joiningPlayer);
+      } else if (nextPlayers.length >= maxPlayers) {
         setJoinError(`Room "${code}" is full (${maxPlayers}/${maxPlayers} players).`);
         return;
+      } else {
+        nextPlayers.push(joiningPlayer);
       }
 
+      const resolvedConn: ConnectionMode =
+        connectionMode === 'webrtc' ? 'webrtc' : 'local';
       const updated: RoomState = {
         ...cached,
         chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
-        connectionMode: cached.connectionMode === 'passplay' ? 'local' : cached.connectionMode,
-        players: [...cached.players, joiningPlayer],
+        connectionMode: resolvedConn,
+        players: nextPlayers,
         updatedAt: Date.now(),
       };
 
@@ -641,7 +784,7 @@ export default function App() {
         roomCode: code,
         playerId,
         host: false,
-        connectionMode: 'local',
+        connectionMode: resolvedConn,
         initialState: updated,
         joiningPlayer,
       });
@@ -649,59 +792,14 @@ export default function App() {
       return;
     }
 
-    setJoinError(null);
-    setLocalPlayerId(playerId);
-    setIsHost(false);
-
-    if (cached) {
-      const maxPlayers = cached.mode === 'couples' ? 2 : 8;
-      const alreadyIn = cached.players.some((p) => p.id === playerId);
-      const nextRoom: RoomState =
-        !alreadyIn && cached.players.length < maxPlayers
-          ? {
-              ...cached,
-              chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
-              players: [...cached.players, joiningPlayer],
-              updatedAt: Date.now(),
-            }
-          : {
-              ...cached,
-              chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
-            };
-      resetRoomTrackers(nextRoom.tod.completedCount);
-      setRoom(nextRoom);
-      setHomeMode(nextRoom.mode);
-      attachSync({
-        roomCode: code,
-        playerId,
-        host: false,
-        connectionMode: 'webrtc',
-        initialState: nextRoom,
-        joiningPlayer,
-      });
-      syncRef.current?.publishState(nextRoom);
-    } else {
-      resetRoomTrackers(0);
-      const placeholder = createInitialRoomState({
-        roomCode: code,
-        mode: homeMode,
-        connectionMode: 'webrtc',
-        hostPlayer: joiningPlayer,
-      });
-      setRoom(placeholder);
-      attachSync({
-        roomCode: code,
-        playerId,
-        host: false,
-        connectionMode: 'webrtc',
-        initialState: null,
-        joiningPlayer,
-      });
-    }
+    setJoinError(
+      `Room "${code}" wasn’t found. Double-check the 6-character code or ask the host to create a room first.`
+    );
   };
 
   const handleLeaveRoom = async () => {
     if (room) {
+      syncRef.current?.announceLeave(localPlayerId);
       leaveCloudRoom({ roomCode: room.roomCode, profileId }).catch(() => {});
     }
 
@@ -799,12 +897,13 @@ export default function App() {
   const handleToggleConnectionMode = (nextConn: ConnectionMode) => {
     if (!room) return;
     const maxPlayers = room.mode === 'couples' ? 2 : 8;
-    let nextPlayers = room.players;
+    let nextPlayers = [...room.players];
+
     if (nextConn === 'passplay' && nextPlayers.length < 2) {
       nextPlayers = [
         ...nextPlayers,
         {
-          id: createPlayerId(),
+          id: `p-local-${Date.now()}`,
           name: room.mode === 'couples' ? 'Partner' : 'Player 2',
           avatar: room.mode === 'couples' ? '🦋' : '🐼',
           score: 0,
@@ -812,6 +911,12 @@ export default function App() {
           joinedAt: Date.now(),
         },
       ].slice(0, maxPlayers);
+    } else if (nextConn !== 'passplay') {
+      // Remove synthetic local placeholders so real partners/friends can join freely
+      const realPlayers = nextPlayers.filter((p) => !isSyntheticLocalPlayer(p));
+      if (realPlayers.length > 0) {
+        nextPlayers = realPlayers;
+      }
     }
 
     const nextRoom: RoomState = {
@@ -841,7 +946,7 @@ export default function App() {
         players: [
           ...prev.players,
           {
-            id: createPlayerId(),
+            id: `p-local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
             name,
             avatar,
             score: 0,
@@ -985,8 +1090,9 @@ export default function App() {
                 setSoundMuted(nextMuted);
                 if (!nextMuted) sfx.click();
               }}
-              aria-label={muted ? 'Unmute sound effects' : 'Mute sound effects'}
-              title={muted ? 'Unmute sounds' : 'Mute sounds'}
+              aria-label={muted ? 'Unmute sound effects (Shortcut: M)' : 'Mute sound effects (Shortcut: M)'}
+              aria-keyshortcuts="m"
+              title={muted ? 'Unmute sounds (M)' : 'Mute sounds (M)'}
               className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
@@ -998,8 +1104,9 @@ export default function App() {
                 sfx.click();
                 setDarkMode((d) => !d);
               }}
-              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-              title={darkMode ? 'Light mode' : 'Dark mode'}
+              aria-label={darkMode ? 'Switch to light mode (Shortcut: T)' : 'Switch to dark mode (Shortcut: T)'}
+              aria-keyshortcuts="t"
+              title={darkMode ? 'Light mode (T)' : 'Dark mode (T)'}
               className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-stone-600 dark:text-slate-300 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -1124,6 +1231,13 @@ export default function App() {
 
       {/* Synced Floating Emoji Reactions */}
       <FloatingReactionsOverlay reactions={reactions} />
+
+      {/* Live Player Join / Leave Notifications */}
+      <PlayerJoinToast
+        notices={playerNotices}
+        mode={activeMode}
+        onDismiss={(id) => setPlayerNotices((curr) => curr.filter((n) => n.id !== id))}
+      />
 
       {/* Achievement Unlocked Notification Toast */}
       <AchievementToast

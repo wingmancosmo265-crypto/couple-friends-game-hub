@@ -20,7 +20,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     let friendly = 'Something unexpected happened while syncing your session.';
     if (error?.message) {
       if (error.message.includes('Missing or insufficient permissions')) {
-        friendly = 'Your session needs a quick refresh or sign-in to access this room.';
+        friendly = 'Your session needs a quick refresh to reconnect to this room.';
       } else if (error.message.includes('Quota exceeded')) {
         friendly = 'Daily cloud database quota has been reached. Local & Pass-and-Play modes still work!';
       }

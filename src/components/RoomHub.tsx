@@ -14,6 +14,7 @@ import {
   Trash2,
   Trophy,
   UserPlus,
+  Users,
   Wifi,
 } from 'lucide-react';
 import { AVATAR_OPTIONS, REACTION_EMOJIS } from '../data/prompts';
@@ -109,7 +110,7 @@ export function PersistentRoomBar({
                 }}
                 className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap ${theme.secondaryBtn}`}
               >
-                All Games
+                Lobby
               </button>
             )}
             <button
@@ -281,6 +282,7 @@ const GAME_CATALOG: Array<{
 
 export function RoomHub({
   room,
+  localPlayerId,
   isHost,
   onSelectGame,
   onToggleConnectionMode,
@@ -385,8 +387,48 @@ export function RoomHub({
           </div>
         </section>
 
-        {/* Right 4 cols: Lobby Control Center (Play Mode, Players, Leaderboard / Compatibility) */}
+        {/* Right 4 cols: Lobby Control Center (Joined Players, Play Mode, Leaderboard / Compatibility) */}
         <aside className="lg:col-span-4 space-y-5">
+          {/* Joined Players Roster Card (always shows names of players who joined the room) */}
+          <div className={`rounded-2xl p-5 space-y-3.5 ${theme.surface}`}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Users className={`w-4 h-4 shrink-0 ${theme.accentText}`} />
+                <h2 className="font-display text-base font-bold">Players in Room</h2>
+              </div>
+              <span className="font-mono text-xs font-semibold tabular-nums text-stone-500 dark:text-slate-400">
+                {room.players.length}/{maxPlayers} joined
+              </span>
+            </div>
+
+            <ul className="divide-y divide-stone-100 dark:divide-slate-800/80" aria-label="Players who joined this room">
+              {room.players.map((p) => {
+                const isSelf = p.id === localPlayerId;
+                return (
+                  <li key={p.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-lg leading-none shrink-0" aria-hidden="true">
+                        {p.avatar}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-stone-900 dark:text-white truncate">
+                          {p.name}
+                        </div>
+                        <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                          {p.isHost ? 'Room Host' : 'Joined room'}
+                          {isSelf && room.connectionMode !== 'passplay' ? ' · You' : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                      Ready
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
           {/* Mode Signature Card */}
           <div className={`rounded-2xl p-5 space-y-4 ${theme.surface}`}>
             {room.mode === 'couples' ? (

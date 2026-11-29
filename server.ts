@@ -38,6 +38,266 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
 });
 
+// ==================== LIVE MULTIPLAYER ROOM & LOBBY RELAY ====================
+const ROOM_CODE_RE = /^[A-Z0-9]{4,8}$/;
+const MAX_ACTIVE_ROOMS = 500;
+const ROOM_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+interface StoredRoomRecord {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  state: any;
+  lastTouchedAt: number;
+  clients: Set<express.Response>;
+}
+
+const activeRooms = new Map<string, StoredRoomRecord>();
+
+function pruneStaleRooms() {
+  const now = Date.now();
+  for (const [code, rec] of activeRooms.entries()) {
+    if (now - rec.lastTouchedAt > ROOM_TTL_MS && rec.clients.size === 0) {
+      activeRooms.delete(code);
+    }
+  }
+  if (activeRooms.size > MAX_ACTIVE_ROOMS) {
+    const oldest = Array.from(activeRooms.entries()).sort(
+      (a, b) => a[1].lastTouchedAt - b[1].lastTouchedAt
+    );
+    const excess = activeRooms.size - MAX_ACTIVE_ROOMS;
+    for (let i = 0; i < excess; i++) {
+      activeRooms.delete(oldest[i][0]);
+    }
+  }
+}
+
+function broadcastRoomEvent(code: string, payload: unknown) {
+  const rec = activeRooms.get(code);
+  if (!rec || rec.clients.size === 0) return;
+  const frame = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const clientRes of rec.clients) {
+    try {
+      clientRes.write(frame);
+    } catch {
+      rec.clients.delete(clientRes);
+    }
+  }
+}
+
+app.get("/api/rooms/:code", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  if (!ROOM_CODE_RE.test(code)) {
+    res.status(400).json({ error: "Invalid room code." });
+    return;
+  }
+  pruneStaleRooms();
+  const rec = activeRooms.get(code);
+  if (!rec) {
+    res.status(404).json({ error: "Room not found." });
+    return;
+  }
+  rec.lastTouchedAt = Date.now();
+  res.json({ state: rec.state });
+});
+
+app.put("/api/rooms/:code", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  if (!ROOM_CODE_RE.test(code)) {
+    res.status(400).json({ error: "Invalid room code." });
+    return;
+  }
+  const incomingState = req.body?.state;
+  const senderId = sanitizeString(req.body?.senderId, 64);
+  if (!incomingState || typeof incomingState !== "object" || incomingState.roomCode !== code) {
+    res.status(400).json({ error: "Invalid room state payload." });
+    return;
+  }
+
+  pruneStaleRooms();
+  const existing = activeRooms.get(code);
+  const incomingUpdatedAt = Number(incomingState.updatedAt) || Date.now();
+  const existingUpdatedAt = existing ? Number(existing.state?.updatedAt) || 0 : 0;
+
+  if (!existing) {
+    activeRooms.set(code, {
+      state: incomingState,
+      lastTouchedAt: Date.now(),
+      clients: new Set(),
+    });
+  } else if (incomingUpdatedAt >= existingUpdatedAt) {
+    existing.state = incomingState;
+    existing.lastTouchedAt = Date.now();
+  }
+
+  const latest = activeRooms.get(code)!.state;
+  broadcastRoomEvent(code, {
+    type: "STATE_SYNC",
+    state: latest,
+    senderId,
+  });
+  res.json({ ok: true, state: latest });
+});
+
+app.post("/api/rooms/:code/join", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  if (!ROOM_CODE_RE.test(code)) {
+    res.status(400).json({ error: "Invalid room code." });
+    return;
+  }
+  pruneStaleRooms();
+  const rec = activeRooms.get(code);
+  if (!rec || !rec.state) {
+    res.status(404).json({ error: `Room "${code}" was not found. Ask the host to create it first.` });
+    return;
+  }
+
+  const rawPlayer = req.body?.player;
+  const playerId = sanitizeString(rawPlayer?.id, 64);
+  const playerName = sanitizeString(rawPlayer?.name, 24) || "Player";
+  const playerAvatar = sanitizeString(rawPlayer?.avatar, 12) || "🦊";
+  if (!playerId) {
+    res.status(400).json({ error: "Invalid player payload." });
+    return;
+  }
+
+  const state = rec.state;
+  const maxPlayers = state.mode === "couples" ? 2 : 8;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const currentPlayers: any[] = Array.isArray(state.players) ? [...state.players] : [];
+  const alreadyPresent = currentPlayers.some((p) => p.id === playerId);
+
+  if (!alreadyPresent) {
+    // If host started in Pass & Play with a synthetic placeholder (p-local-*), replace it cleanly
+    const placeholderIdx = currentPlayers.findIndex(
+      (p) => typeof p.id === "string" && p.id.startsWith("p-local-") && !p.isHost
+    );
+    const joiningObj = {
+      id: playerId,
+      name: playerName,
+      avatar: playerAvatar,
+      score: 0,
+      isHost: false,
+      joinedAt: Date.now(),
+    };
+
+    if (placeholderIdx !== -1 && state.connectionMode === "passplay") {
+      currentPlayers.splice(placeholderIdx, 1, joiningObj);
+    } else if (currentPlayers.length >= maxPlayers) {
+      res.status(409).json({
+        error: `Room "${code}" is full (${maxPlayers}/${maxPlayers} players).`,
+      });
+      return;
+    } else {
+      currentPlayers.push(joiningObj);
+    }
+  }
+
+  const nextState = {
+    ...state,
+    connectionMode: state.connectionMode === "passplay" ? "webrtc" : state.connectionMode,
+    players: currentPlayers,
+    updatedAt: Date.now(),
+  };
+
+  rec.state = nextState;
+  rec.lastTouchedAt = Date.now();
+  broadcastRoomEvent(code, {
+    type: "STATE_SYNC",
+    state: nextState,
+    senderId: playerId,
+  });
+
+  res.json({ ok: true, state: nextState });
+});
+
+app.post("/api/rooms/:code/leave", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  const playerId = sanitizeString(req.body?.playerId, 64);
+  if (!ROOM_CODE_RE.test(code) || !playerId) {
+    res.status(400).json({ error: "Invalid request." });
+    return;
+  }
+  const rec = activeRooms.get(code);
+  if (!rec || !rec.state) {
+    res.json({ ok: true });
+    return;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const currentPlayers: any[] = Array.isArray(rec.state.players) ? rec.state.players : [];
+  const remaining = currentPlayers.filter((p) => p.id !== playerId);
+  if (remaining.length > 0 && remaining.length !== currentPlayers.length) {
+    rec.state = {
+      ...rec.state,
+      players: remaining,
+      updatedAt: Date.now(),
+    };
+    rec.lastTouchedAt = Date.now();
+    broadcastRoomEvent(code, {
+      type: "STATE_SYNC",
+      state: rec.state,
+      senderId: playerId,
+    });
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/rooms/:code/signal", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  if (!ROOM_CODE_RE.test(code)) {
+    res.status(400).json({ error: "Invalid room code." });
+    return;
+  }
+  const msg = req.body;
+  if (!msg || typeof msg !== "object" || (msg.type !== "REACTION" && msg.type !== "CHAT_MESSAGE")) {
+    res.status(400).json({ error: "Invalid signal message." });
+    return;
+  }
+  broadcastRoomEvent(code, msg);
+  res.json({ ok: true });
+});
+
+app.get("/api/rooms/:code/events", (req, res) => {
+  const code = String(req.params.code || "").trim().toUpperCase();
+  if (!ROOM_CODE_RE.test(code)) {
+    res.status(400).end();
+    return;
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  let rec = activeRooms.get(code);
+  if (!rec) {
+    rec = {
+      state: null,
+      lastTouchedAt: Date.now(),
+      clients: new Set(),
+    };
+    activeRooms.set(code, rec);
+  }
+  rec.clients.add(res);
+  rec.lastTouchedAt = Date.now();
+
+  if (rec.state) {
+    res.write(`data: ${JSON.stringify({ type: "STATE_SYNC", state: rec.state, senderId: "__server__" })}\n\n`);
+  }
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 25000);
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    rec?.clients.delete(res);
+  });
+});
+
 app.post("/api/ai/quiz", async (req, res) => {
   const ai = getAiClient();
   if (!ai) {

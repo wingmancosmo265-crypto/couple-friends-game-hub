@@ -15,6 +15,10 @@ const ROOM_STORAGE_PREFIX = 'bondbox_room_v1_';
 const CHANNEL_PREFIX = 'bondbox_sync_v1_';
 const PEER_PREFIX = 'bondbox-room-v1-';
 
+export function isSyntheticLocalPlayer(player: Player): boolean {
+  return player.id.startsWith('p-local-') && !player.isHost;
+}
+
 export function generateRoomCode(): string {
   const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
   const digits = '23456789';
@@ -152,6 +156,35 @@ export function saveRoomToStorage(state: RoomState): void {
   }
 }
 
+export async function joinRoomViaServer(
+  roomCode: string,
+  player: Player
+): Promise<{ ok: true; state: RoomState } | { ok: false; error: string; status: number }> {
+  const code = roomCode.trim().toUpperCase();
+  try {
+    const res = await fetch(`/api/rooms/${encodeURIComponent(code)}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.state) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : `Room "${code}" was not found.`,
+        status: res.status,
+      };
+    }
+    return { ok: true, state: data.state as RoomState };
+  } catch {
+    return {
+      ok: false,
+      error: 'Could not reach room server right now.',
+      status: 0,
+    };
+  }
+}
+
 export interface RoomSyncCallbacks {
   onState: (state: RoomState) => void;
   onReaction: (reaction: FloatingReaction) => void;
@@ -167,6 +200,8 @@ export class RoomSyncManager {
   private connectionMode: ConnectionMode;
   private callbacks: RoomSyncCallbacks;
   private channel: BroadcastChannel | null = null;
+  private eventSource: EventSource | null = null;
+  private sseConnected = false;
   private peer: Peer | null = null;
   private hostConn: DataConnection | null = null;
   private clientConns: Map<string, DataConnection> = new Map();
@@ -193,13 +228,11 @@ export class RoomSyncManager {
   }
 
   private init() {
-    if (this.connectionMode === 'passplay') {
-      if (this.latestState) saveRoomToStorage(this.latestState);
-      this.callbacks.onStatusChange('passplay');
-      return;
+    if (this.latestState) {
+      saveRoomToStorage(this.latestState);
     }
 
-    // 1. Always initialize BroadcastChannel + localStorage listener for instant multi-tab sync
+    // 1. Always initialize BroadcastChannel + localStorage listener so tabs always stay in sync
     if (typeof BroadcastChannel !== 'undefined') {
       this.channel = new BroadcastChannel(`${CHANNEL_PREFIX}${this.roomCode}`);
       this.channel.onmessage = (event: MessageEvent<SyncMessage>) => {
@@ -223,6 +256,14 @@ export class RoomSyncManager {
     };
     window.addEventListener('storage', this.storageHandler);
 
+    // 2. Always attach same-origin SSE room relay so cross-device & incognito joins work seamlessly
+    this.initServerRelay();
+
+    if (this.connectionMode === 'passplay') {
+      this.callbacks.onStatusChange('passplay');
+      return;
+    }
+
     if (this.connectionMode === 'local') {
       this.callbacks.onStatusChange('local');
       if (!this.isHost) {
@@ -231,12 +272,45 @@ export class RoomSyncManager {
       return;
     }
 
-    // 2. PeerJS WebRTC cross-device sync
+    // 3. PeerJS WebRTC cross-device sync (enhanced by SSE relay fallback)
     this.initWebRTC();
   }
 
+  private initServerRelay() {
+    if (typeof EventSource === 'undefined') return;
+    try {
+      const es = new EventSource(`/api/rooms/${encodeURIComponent(this.roomCode)}/events`);
+      this.eventSource = es;
+
+      es.onopen = () => {
+        if (this.destroyed) return;
+        this.sseConnected = true;
+        if (this.connectionMode === 'webrtc') {
+          this.callbacks.onStatusChange(this.isHost ? 'webrtc-host' : 'webrtc-connected');
+        }
+      };
+
+      es.onmessage = (event) => {
+        if (this.destroyed || !event.data) return;
+        try {
+          const msg = JSON.parse(event.data) as SyncMessage;
+          if (!msg || msg.senderId === this.localPlayerId) return;
+          this.handleIncomingMessage(msg);
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      es.onerror = () => {
+        this.sseConnected = false;
+      };
+    } catch {
+      // Non-fatal if EventSource unavailable
+    }
+  }
+
   private initWebRTC() {
-    this.callbacks.onStatusChange('connecting');
+    this.callbacks.onStatusChange(this.sseConnected ? (this.isHost ? 'webrtc-host' : 'webrtc-connected') : 'connecting');
     const hostPeerId = `${PEER_PREFIX}${this.roomCode}`;
 
     try {
@@ -253,9 +327,9 @@ export class RoomSyncManager {
 
           const connectTimeout = window.setTimeout(() => {
             if (!conn.open && !this.destroyed) {
-              this.callbacks.onStatusChange('webrtc-fallback');
+              this.callbacks.onStatusChange(this.sseConnected ? 'webrtc-connected' : 'webrtc-fallback');
             }
-          }, 7000);
+          }, 5000);
 
           conn.on('open', () => {
             window.clearTimeout(connectTimeout);
@@ -273,13 +347,13 @@ export class RoomSyncManager {
           conn.on('error', () => {
             window.clearTimeout(connectTimeout);
             if (!this.destroyed) {
-              this.callbacks.onStatusChange('webrtc-fallback');
+              this.callbacks.onStatusChange(this.sseConnected ? 'webrtc-connected' : 'webrtc-fallback');
             }
           });
 
           conn.on('close', () => {
             if (!this.destroyed) {
-              this.callbacks.onStatusChange('webrtc-fallback');
+              this.callbacks.onStatusChange(this.sseConnected ? 'webrtc-connected' : 'webrtc-fallback');
             }
           });
         }
@@ -308,16 +382,17 @@ export class RoomSyncManager {
         });
       }
 
-      peer.on('error', (err) => {
+      peer.on('error', () => {
         if (this.destroyed) return;
-        console.warn('[BondBox WebRTC]', err?.type || err);
-        this.callbacks.onStatusChange('webrtc-fallback');
-        if (this.callbacks.onError) {
-          this.callbacks.onError('Cross-device WebRTC unavailable right now — local multi-tab sync remains active.');
-        }
+        // Seamless server SSE relay remains active even if PeerJS public broker is unreachable
+        this.callbacks.onStatusChange(
+          this.sseConnected ? (this.isHost ? 'webrtc-host' : 'webrtc-connected') : 'webrtc-fallback'
+        );
       });
     } catch {
-      this.callbacks.onStatusChange('webrtc-fallback');
+      this.callbacks.onStatusChange(
+        this.sseConnected ? (this.isHost ? 'webrtc-host' : 'webrtc-connected') : 'webrtc-fallback'
+      );
     }
   }
 
@@ -325,11 +400,12 @@ export class RoomSyncManager {
     if (msg.type === 'STATE_SYNC') {
       if (!this.latestState || msg.state.updatedAt >= this.latestState.updatedAt) {
         this.latestState = msg.state;
+        this.connectionMode = msg.state.connectionMode;
         saveRoomToStorage(msg.state);
         this.callbacks.onState(msg.state);
       }
-      // If host receives a state update from a client, relay to all other WebRTC clients
-      if (this.isHost) {
+      // If host receives a state update from a WebRTC client, relay to other WebRTC clients
+      if (this.isHost && fromPeerId) {
         this.relayWebRTC(msg, fromPeerId);
       }
     } else if (msg.type === 'STATE_REQUEST') {
@@ -349,16 +425,29 @@ export class RoomSyncManager {
       if (this.latestState && this.isHost) {
         const exists = this.latestState.players.some((p) => p.id === msg.player.id);
         const maxPlayers = this.latestState.mode === 'couples' ? 2 : 8;
-        if (!exists && this.latestState.players.length < maxPlayers) {
-          const nextState: RoomState = {
-            ...this.latestState,
-            players: [...this.latestState.players, msg.player],
-            updatedAt: Date.now(),
-          };
-          this.publishState(nextState);
-        } else {
-          this.publishState(this.latestState);
+        let nextPlayers = [...this.latestState.players];
+
+        if (!exists) {
+          const placeholderIdx = nextPlayers.findIndex(isSyntheticLocalPlayer);
+          if (placeholderIdx !== -1 && this.latestState.connectionMode === 'passplay') {
+            nextPlayers.splice(placeholderIdx, 1, msg.player);
+          } else if (nextPlayers.length < maxPlayers) {
+            nextPlayers.push(msg.player);
+          }
         }
+
+        const nextConnMode: ConnectionMode =
+          this.latestState.connectionMode === 'passplay' ? 'local' : this.latestState.connectionMode;
+
+        const nextState: RoomState = {
+          ...this.latestState,
+          connectionMode: nextConnMode,
+          players: nextPlayers,
+          updatedAt: Date.now(),
+        };
+        this.connectionMode = nextConnMode;
+        this.callbacks.onState(nextState);
+        this.publishState(nextState);
       }
     } else if (msg.type === 'PLAYER_LEAVE') {
       if (this.latestState && this.isHost) {
@@ -369,17 +458,18 @@ export class RoomSyncManager {
             players: filtered,
             updatedAt: Date.now(),
           };
+          this.callbacks.onState(nextState);
           this.publishState(nextState);
         }
       }
     } else if (msg.type === 'REACTION') {
       this.callbacks.onReaction(msg.reaction);
-      if (this.isHost) {
+      if (this.isHost && fromPeerId) {
         this.relayWebRTC(msg, fromPeerId);
       }
     } else if (msg.type === 'CHAT_MESSAGE') {
       this.callbacks.onChatMessage?.(msg.message);
-      if (this.isHost) {
+      if (this.isHost && fromPeerId) {
         this.relayWebRTC(msg, fromPeerId);
       }
     }
@@ -413,10 +503,30 @@ export class RoomSyncManager {
     }
   }
 
+  private pushStateToServer(nextState: RoomState) {
+    fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: nextState, senderId: this.localPlayerId }),
+    }).catch(() => {
+      // Non-blocking fallback if offline
+    });
+  }
+
+  private pushSignalToServer(msg: SyncMessage) {
+    fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/signal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msg),
+    }).catch(() => {
+      // Non-blocking fallback if offline
+    });
+  }
+
   public publishState(nextState: RoomState) {
     this.latestState = nextState;
     saveRoomToStorage(nextState);
-    if (this.connectionMode === 'passplay') return;
+    this.pushStateToServer(nextState);
 
     const msg: SyncMessage = {
       type: 'STATE_SYNC',
@@ -424,11 +534,12 @@ export class RoomSyncManager {
       senderId: this.localPlayerId,
     };
     this.broadcastLocal(msg);
-    this.relayWebRTC(msg);
+    if (this.connectionMode !== 'passplay') {
+      this.relayWebRTC(msg);
+    }
   }
 
   public announceJoin(player: Player) {
-    if (this.connectionMode === 'passplay') return;
     const msg: SyncMessage = {
       type: 'PLAYER_JOIN',
       player,
@@ -438,8 +549,23 @@ export class RoomSyncManager {
     this.relayWebRTC(msg);
   }
 
+  public announceLeave(playerId: string) {
+    const msg: SyncMessage = {
+      type: 'PLAYER_LEAVE',
+      playerId,
+      senderId: this.localPlayerId,
+    };
+    this.broadcastLocal(msg);
+    this.relayWebRTC(msg);
+    fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/leave`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
   public sendReaction(reaction: FloatingReaction) {
-    if (this.connectionMode === 'passplay') return;
     const msg: SyncMessage = {
       type: 'REACTION',
       reaction,
@@ -447,10 +573,10 @@ export class RoomSyncManager {
     };
     this.broadcastLocal(msg);
     this.relayWebRTC(msg);
+    this.pushSignalToServer(msg);
   }
 
   public sendChatMessage(message: ChatMessageItem) {
-    if (this.connectionMode === 'passplay') return;
     const msg: SyncMessage = {
       type: 'CHAT_MESSAGE',
       message,
@@ -458,10 +584,17 @@ export class RoomSyncManager {
     };
     this.broadcastLocal(msg);
     this.relayWebRTC(msg);
+    this.pushSignalToServer(msg);
   }
 
   public destroy() {
     this.destroyed = true;
+    try {
+      this.eventSource?.close();
+    } catch {
+      // Ignore
+    }
+    this.eventSource = null;
     try {
       this.channel?.close();
     } catch {
