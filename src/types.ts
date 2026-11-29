@@ -131,7 +131,6 @@ export interface TwoTruthsState {
 export interface ChatMessageItem {
   id: string;
   senderId: string;
-  senderUid?: string;
   senderName: string;
   senderAvatar: string;
   text: string;
@@ -140,14 +139,37 @@ export interface ChatMessageItem {
   source?: 'cloud' | 'local';
 }
 
-export interface UserProfileData {
-  uid: string;
+export type AchievementId =
+  | 'first_spark'
+  | 'played_10_games'
+  | 'quiz_rookie'
+  | 'won_5_quizzes'
+  | 'grid_tactician'
+  | 'mind_reader'
+  | 'fearless_spirit'
+  | 'master_bluffer'
+  | 'table_chatter'
+  | 'score_legend';
+
+export interface AchievementStats {
+  gamesPlayed: number;
+  totalScore: number;
+  quizzesWon: number;
+  ticTacToeWins: number;
+  wyrMatches: number;
+  truthsDaresCompleted: number;
+  twoTruthsBluffs: number;
+  messagesSent: number;
+}
+
+export type AchievementStatsDelta = Partial<AchievementStats>;
+
+export interface UserProfileData extends AchievementStats {
+  profileId: string;
   displayName: string;
   avatar: string;
   favoriteMode: GroupMode;
-  email: string;
-  gamesPlayed: number;
-  totalScore: number;
+  unlockedAchievements: AchievementId[];
 }
 
 export interface RoomState {

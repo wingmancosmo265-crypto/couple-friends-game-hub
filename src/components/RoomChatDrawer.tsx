@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Cloud, LogIn, MessageCircle, Send, X } from 'lucide-react';
+import { Cloud, MessageCircle, Send, X } from 'lucide-react';
 import { sfx } from '../lib/sound';
 import type { ChatMessageItem, Player, RoomState } from '../types';
 import { getModeTheme } from './ThemeHelpers';
@@ -8,13 +8,12 @@ interface RoomChatDrawerProps {
   room: RoomState;
   messages: ChatMessageItem[];
   localPlayerId: string;
-  signedInUid: string | null;
+  profileId: string;
   cloudConnected: boolean;
   isOpen: boolean;
   unreadCount: number;
   onOpenChange: (open: boolean) => void;
   onSendMessage: (params: { text: string; kind: 'chat' | 'quick'; sender: Player }) => void;
-  onOpenAuthModal: () => void;
 }
 
 const QUICK_CHATS = {
@@ -34,13 +33,12 @@ export function RoomChatDrawer({
   room,
   messages,
   localPlayerId,
-  signedInUid,
+  profileId,
   cloudConnected,
   isOpen,
   unreadCount,
   onOpenChange,
   onSendMessage,
-  onOpenAuthModal,
 }: RoomChatDrawerProps) {
   const theme = getModeTheme(room.mode);
   const [draft, setDraft] = useState('');
@@ -152,22 +150,6 @@ export function RoomChatDrawer({
               </button>
             </div>
 
-            {/* Optional subtle sign-in invite for cross-device cloud chat */}
-            {!signedInUid && (
-              <div className={`px-4 py-2.5 border-b ${theme.border} ${theme.surfaceSubtle} flex items-center justify-between gap-2 text-xs`}>
-                <span className="text-stone-600 dark:text-slate-300">
-                  Sign in for cloud-saved cross-device chat
-                </span>
-                <button
-                  type="button"
-                  onClick={onOpenAuthModal}
-                  className={`font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer ${theme.accentText} hover:underline`}
-                >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In</span>
-                </button>
-              </div>
-            )}
 
             {/* Pass & Play Sender Switcher */}
             {isPassPlay && room.players.length > 1 && (
@@ -214,8 +196,8 @@ export function RoomChatDrawer({
               ) : (
                 messages.map((msg) => {
                   const isMine =
-                    (signedInUid && msg.senderUid === signedInUid) ||
-                    msg.senderId === (isPassPlay ? activeSender?.id : localPlayerId);
+                    msg.senderId === (isPassPlay ? activeSender?.id : localPlayerId) ||
+                    (!isPassPlay && msg.senderId === profileId);
 
                   return (
                     <div

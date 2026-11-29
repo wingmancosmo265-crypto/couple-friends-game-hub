@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { LogIn, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
-import { AuthModal } from './components/AuthModal';
+import { Moon, Sun, Volume2, VolumeX } from 'lucide-react';
+import { AchievementToast } from './components/AchievementToast';
 import { FloatingReactionsOverlay } from './components/FloatingReactionsOverlay';
 import { HomeScreen } from './components/HomeScreen';
+import { ProfileModal } from './components/ProfileModal';
 import { RoomChatDrawer } from './components/RoomChatDrawer';
 import { PersistentRoomBar, RoomHub } from './components/RoomHub';
 import { getModeTheme } from './components/ThemeHelpers';
@@ -13,17 +13,22 @@ import { TruthOrDareGame } from './components/games/TruthOrDareGame';
 import { TwoTruthsLieGame } from './components/games/TwoTruthsLieGame';
 import { WouldYouRatherGame } from './components/games/WouldYouRatherGame';
 import {
-  auth,
+  ACHIEVEMENTS,
+  applyStatsDelta,
+  evaluateAchievements,
+  type AchievementDefinition,
+} from './data/achievements';
+import {
+  getOrCreateLocalProfileId,
   leaveCloudRoom,
-  loadOrCreateUserProfile,
-  recordUserSessionStats,
+  loadOrCreatePlayerProfile,
+  persistAchievementStats,
+  readCachedProfile,
   sendCloudChatMessage,
-  signInWithGoogle,
-  signOutUser,
   subscribeCloudChat,
-  subscribeCloudRoomMembers,
   syncCloudRoomMembership,
-  updateUserProfilePreferences,
+  updatePlayerProfilePreferences,
+  writeCachedProfile,
 } from './lib/firebase';
 import {
   createInitialRoomState,
@@ -33,6 +38,7 @@ import {
 } from './lib/roomSync';
 import { getSoundMuted, setSoundMuted, sfx } from './lib/sound';
 import type {
+  AchievementStatsDelta,
   ChatMessageItem,
   ConnectionMode,
   FloatingReaction,
@@ -62,13 +68,14 @@ export default function App() {
   const [muted, setMuted] = useState<boolean>(() => getSoundMuted());
   const [homeMode, setHomeMode] = useState<GroupMode>('couples');
 
-  // Firebase Auth & Profile state
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState<boolean>(false);
-  const [userProfile, setUserProfile] = useState<UserProfileData | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
-  const [authLoading, setAuthLoading] = useState<boolean>(false);
-  const [authError, setAuthError] = useState<string | null>(null);
+  // Login-free persistent Firebase Profile & Achievements state
+  const [profileId] = useState<string>(() => getOrCreateLocalProfileId());
+  const [userProfile, setUserProfile] = useState<UserProfileData>(() =>
+    readCachedProfile(profileId)
+  );
+  const [profileCloudSynced, setProfileCloudSynced] = useState<boolean>(false);
+  const [profileModalOpen, setProfileModalOpen] = useState<boolean>(false);
+  const [toastQueue, setToastQueue] = useState<AchievementDefinition[]>([]);
 
   // Room & Multiplayer state
   const [room, setRoom] = useState<RoomState | null>(null);
@@ -79,16 +86,28 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
-  // Live In-Game Chat state (combines Firestore cloud chat + local/WebRTC room chat)
+  // Live In-Game Chat state
   const [chatOpen, setChatOpen] = useState<boolean>(false);
-  const [unreadChatCount, setUnreadChatCount] = useState<boolean | number>(0);
+  const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
   const [cloudMessages, setCloudMessages] = useState<ChatMessageItem[]>([]);
-  const [cloudMemberUids, setCloudMemberUids] = useState<string[]>([]);
   const [cloudChatConnected, setCloudChatConnected] = useState<boolean>(false);
 
   const syncRef = useRef<RoomSyncManager | null>(null);
   const chatOpenRef = useRef<boolean>(false);
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const userProfileRef = useRef<UserProfileData>(userProfile);
+  const persistChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  // Idempotent game milestone trackers
+  const recordedQuizKeyRef = useRef<string>('');
+  const recordedTttKeyRef = useRef<string>('');
+  const recordedWyrKeyRef = useRef<string>('');
+  const lastTodCompletedRef = useRef<number>(0);
+  const recordedTwoTruthsKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    userProfileRef.current = userProfile;
+  }, [userProfile]);
 
   useEffect(() => {
     chatOpenRef.current = chatOpen;
@@ -96,6 +115,52 @@ export default function App() {
       setUnreadChatCount(0);
     }
   }, [chatOpen]);
+
+  // Auto-dismiss active achievement toast after 4.5s
+  const activeToast = toastQueue[0] ?? null;
+  useEffect(() => {
+    if (!activeToast) return;
+    const t = window.setTimeout(() => {
+      setToastQueue((q) => q.slice(1));
+    }, 4500);
+    return () => window.clearTimeout(t);
+  }, [activeToast]);
+
+  // Core milestone recording helper (updates local cache immediately + persists monotonically to Firebase)
+  const recordMilestone = useCallback(
+    (delta: AchievementStatsDelta) => {
+      const currentProf = userProfileRef.current;
+      const nextStats = applyStatsDelta(currentProf, delta);
+      const { unlockedIds, newlyUnlocked } = evaluateAchievements(
+        nextStats,
+        currentProf.unlockedAchievements
+      );
+      const optimisticProfile: UserProfileData = {
+        ...currentProf,
+        ...nextStats,
+        unlockedAchievements: unlockedIds,
+      };
+      userProfileRef.current = optimisticProfile;
+      setUserProfile(optimisticProfile);
+      writeCachedProfile(optimisticProfile);
+
+      if (newlyUnlocked.length > 0) {
+        sfx.win();
+        setToastQueue((prev) => [...prev, ...newlyUnlocked]);
+      }
+
+      // Serialize Firestore writes in order so concurrent events stay monotonic
+      persistChainRef.current = persistChainRef.current.then(async () => {
+        try {
+          await persistAchievementStats(profileId, currentProf, delta);
+          setProfileCloudSynced(true);
+        } catch (err) {
+          console.warn('[BondBox Achievements] Cloud save failed:', err);
+        }
+      });
+    },
+    [profileId]
+  );
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -107,93 +172,195 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Firebase Auth listener & automatic profile hydration
+  // Hydrate persistent Firebase player profile automatically on mount (no login required)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-
-      if (!user) {
-        setUserProfile(null);
-        setCloudMessages([]);
-        setCloudMemberUids([]);
-        setCloudChatConnected(false);
-        return;
-      }
-
+    let cancelled = false;
+    (async () => {
       try {
-        const loaded = await loadOrCreateUserProfile(user, {
-          avatar: '🦊',
-          favoriteMode: homeMode,
+        const cached = userProfileRef.current;
+        const loaded = await loadOrCreatePlayerProfile(profileId, {
+          displayName: cached.displayName,
+          avatar: cached.avatar,
+          favoriteMode: cached.favoriteMode,
         });
+        if (cancelled) return;
+        userProfileRef.current = loaded;
         setUserProfile(loaded);
+        setProfileCloudSynced(true);
         setHomeMode((prev) => (room ? prev : loaded.favoriteMode));
       } catch (err) {
-        console.warn('[BondBox Auth] Could not load profile:', err);
+        console.warn('[BondBox Profile] Cloud hydration fell back to local cache:', err);
       }
-    });
-    return () => unsub();
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [profileId]);
 
-  // Cloud Firestore real-time room chat subscription when signed in & inside a room
+  // ==================== AUTOMATIC GAME MILESTONE WATCHERS ====================
+
+  // 1. Custom Quiz Show completion
   useEffect(() => {
-    if (!authReady || !firebaseUser || !room?.roomCode) {
+    if (!room || room.quiz.phase !== 'results') return;
+    const key = `${room.roomCode}:quiz:${room.quiz.questionStartedAt}:${room.quiz.questions.length}`;
+    if (recordedQuizKeyRef.current === key) return;
+    recordedQuizKeyRef.current = key;
+
+    const allPoints = Object.values(room.quiz.totalGamePoints);
+    const maxPts = allPoints.length > 0 ? Math.max(...allPoints) : 0;
+    const myPts =
+      room.connectionMode === 'passplay'
+        ? maxPts
+        : room.quiz.totalGamePoints[localPlayerId] || 0;
+
+    let didWin = false;
+    if (room.mode === 'couples') {
+      const totalPossible = Math.max(1, room.quiz.questions.length * room.players.length);
+      const totalRight = Object.values(room.quiz.correctCounts).reduce((a, b) => a + b, 0);
+      didWin = totalRight / totalPossible >= 0.7;
+    } else {
+      didWin = myPts > 0 && myPts >= maxPts;
+    }
+
+    recordMilestone({
+      gamesPlayed: 1,
+      totalScore: myPts,
+      quizzesWon: didWin ? 1 : 0,
+    });
+  }, [room, localPlayerId, recordMilestone]);
+
+  // 2. Tic-Tac-Toe round finish
+  useEffect(() => {
+    if (!room) return;
+    const { winnerId, isDraw, roundNumber } = room.tictactoe;
+    if (!winnerId && !isDraw) return;
+    const key = `${room.roomCode}:ttt:${roundNumber}:${winnerId ?? 'draw'}`;
+    if (recordedTttKeyRef.current === key) return;
+    recordedTttKeyRef.current = key;
+
+    const didWin = Boolean(
+      winnerId && (room.connectionMode === 'passplay' || winnerId === localPlayerId)
+    );
+    recordMilestone({
+      gamesPlayed: 1,
+      ticTacToeWins: didWin ? 1 : 0,
+      totalScore: didWin ? 100 : 0,
+    });
+  }, [room, localPlayerId, recordMilestone]);
+
+  // 3. Would You Rather round reveal
+  useEffect(() => {
+    if (!room || !room.wyr.revealed || room.wyr.roundsCompleted === 0) return;
+    const key = `${room.roomCode}:wyr:${room.wyr.roundsCompleted}`;
+    if (recordedWyrKeyRef.current === key) return;
+    recordedWyrKeyRef.current = key;
+
+    const votersA = room.players.filter((p) => room.wyr.votes[p.id] === 'A').length;
+    const votersB = room.players.filter((p) => room.wyr.votes[p.id] === 'B').length;
+    const totalVoted = votersA + votersB;
+
+    let matched = false;
+    let pts = 0;
+    if (room.mode === 'couples') {
+      matched = totalVoted >= 2 && (votersA === totalVoted || votersB === totalVoted);
+      pts = matched ? 50 : 0;
+    } else if (totalVoted > 0) {
+      if (votersA === totalVoted || votersB === totalVoted) {
+        matched = true;
+        pts = 75;
+      } else if (votersA !== votersB) {
+        const majoritySide = votersA > votersB ? 'A' : 'B';
+        const myVote = room.wyr.votes[localPlayerId];
+        matched = room.connectionMode === 'passplay' || myVote === majoritySide;
+        pts = matched ? 50 : 0;
+      }
+    }
+
+    recordMilestone({
+      gamesPlayed: 1,
+      wyrMatches: matched ? 1 : 0,
+      totalScore: pts,
+    });
+  }, [room, localPlayerId, recordMilestone]);
+
+  // 4. Truth or Dare card completion
+  useEffect(() => {
+    if (!room) {
+      lastTodCompletedRef.current = 0;
+      return;
+    }
+    const count = room.tod.completedCount;
+    if (count > lastTodCompletedRef.current) {
+      const deltaCount = count - lastTodCompletedRef.current;
+      lastTodCompletedRef.current = count;
+      recordMilestone({
+        gamesPlayed: deltaCount,
+        truthsDaresCompleted: deltaCount,
+        totalScore: deltaCount * 100,
+      });
+    } else if (count < lastTodCompletedRef.current) {
+      lastTodCompletedRef.current = count;
+    }
+  }, [room, recordMilestone]);
+
+  // 5. Two Truths & a Lie summary completion
+  useEffect(() => {
+    if (!room || room.twotruths.phase !== 'summary') return;
+    const sumPts = Object.values(room.twotruths.totalGamePoints).reduce((a, b) => a + b, 0);
+    const key = `${room.roomCode}:tt:${room.twotruths.spotlightOrder.join(',')}:${sumPts}`;
+    if (recordedTwoTruthsKeyRef.current === key) return;
+    recordedTwoTruthsKeyRef.current = key;
+
+    const myPts =
+      room.connectionMode === 'passplay'
+        ? Math.max(0, ...Object.values(room.twotruths.totalGamePoints))
+        : room.twotruths.totalGamePoints[localPlayerId] || 0;
+
+    recordMilestone({
+      gamesPlayed: 1,
+      twoTruthsBluffs: myPts > 0 ? 1 : 0,
+      totalScore: myPts,
+    });
+  }, [room, localPlayerId, recordMilestone]);
+
+  // Cloud Firestore real-time room chat subscription when inside a room (no login required)
+  useEffect(() => {
+    if (!room?.roomCode) {
       setCloudMessages([]);
-      setCloudMemberUids([]);
       setCloudChatConnected(false);
       return;
     }
 
     let cancelled = false;
-    let unsubRoom: (() => void) | null = null;
     let unsubChat: (() => void) | null = null;
-
-    const currentLocalPlayer =
-      room.players.find((p) => p.id === localPlayerId) ?? room.players[0];
-    const displayName = currentLocalPlayer?.name || userProfile?.displayName || 'Player';
-    const avatar = currentLocalPlayer?.avatar || userProfile?.avatar || '🦊';
 
     (async () => {
       try {
-        const uids = await syncCloudRoomMembership({
+        await syncCloudRoomMembership({
           roomCode: room.roomCode,
           mode: room.mode,
-          uid: firebaseUser.uid,
-          displayName,
-          avatar,
+          profileId,
         });
         if (cancelled) return;
-        setCloudMemberUids(uids);
         setCloudChatConnected(true);
-
-        unsubRoom = subscribeCloudRoomMembers(
-          room.roomCode,
-          (liveUids) => {
-            if (!cancelled) setCloudMemberUids(liveUids);
-          },
-          () => {
-            if (!cancelled) setCloudChatConnected(false);
-          }
-        );
 
         unsubChat = subscribeCloudChat(
           room.roomCode,
-          firebaseUser.uid,
           (incomingCloud) => {
             if (cancelled) return;
             let newForeignCount = 0;
             for (const m of incomingCloud) {
               if (!seenMsgIdsRef.current.has(m.id)) {
                 seenMsgIdsRef.current.add(m.id);
-                if (m.senderUid !== firebaseUser.uid && !chatOpenRef.current) {
+                if (m.senderId !== localPlayerId && m.senderId !== profileId && !chatOpenRef.current) {
                   newForeignCount += 1;
                 }
               }
             }
             if (newForeignCount > 0) {
               sfx.reaction();
-              setUnreadChatCount((c) => Number(c) + newForeignCount);
+              setUnreadChatCount((c) => c + newForeignCount);
             }
             setCloudMessages(incomingCloud);
           },
@@ -209,13 +376,11 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      unsubRoom?.();
       unsubChat?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, firebaseUser?.uid, room?.roomCode]);
+  }, [profileId, room?.roomCode]);
 
-  // Merge local/WebRTC room chatMessages + Firestore cloudMessages deduplicated by ID
   const mergedMessages = useMemo(() => {
     const map = new Map<string, ChatMessageItem>();
     for (const m of room?.chatMessages ?? []) {
@@ -269,7 +434,7 @@ export default function App() {
 
     if (isIncoming && isNew && !chatOpenRef.current) {
       sfx.reaction();
-      setUnreadChatCount((c) => Number(c) + 1);
+      setUnreadChatCount((c) => c + 1);
     }
   }, []);
 
@@ -333,44 +498,37 @@ export default function App() {
     });
   }, []);
 
-  const handleSignInGoogle = async () => {
-    setAuthLoading(true);
-    setAuthError(null);
-    try {
-      await signInWithGoogle();
-      sfx.join();
-      setAuthModalOpen(false);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError('Could not complete Google sign-in. Please allow popups and try again.');
-      }
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    await signOutUser();
-    setUserProfile(null);
-  };
-
   const handleSaveProfile = async (updates: {
     displayName: string;
     avatar: string;
     favoriteMode: GroupMode;
   }) => {
-    if (!firebaseUser || !userProfile) return;
-    await updateUserProfilePreferences(firebaseUser.uid, updates);
-    setUserProfile({
-      ...userProfile,
+    const nextProf: UserProfileData = {
+      ...userProfileRef.current,
       displayName: updates.displayName,
       avatar: updates.avatar,
       favoriteMode: updates.favoriteMode,
-    });
+    };
+    userProfileRef.current = nextProf;
+    setUserProfile(nextProf);
+    writeCachedProfile(nextProf);
     if (!room) {
       setHomeMode(updates.favoriteMode);
     }
+    try {
+      await updatePlayerProfilePreferences(profileId, updates);
+      setProfileCloudSynced(true);
+    } catch (err) {
+      console.warn('[BondBox Profile] Could not sync preferences to cloud:', err);
+    }
+  };
+
+  const resetRoomTrackers = (initialTodCount = 0) => {
+    recordedQuizKeyRef.current = '';
+    recordedTttKeyRef.current = '';
+    recordedWyrKeyRef.current = '';
+    lastTodCompletedRef.current = initialTodCount;
+    recordedTwoTruthsKeyRef.current = '';
   };
 
   const handleCreateRoom = ({
@@ -403,6 +561,7 @@ export default function App() {
     });
 
     seenMsgIdsRef.current.clear();
+    resetRoomTrackers(0);
     setUnreadChatCount(0);
     setChatOpen(false);
     setJoinError(null);
@@ -471,6 +630,7 @@ export default function App() {
         updatedAt: Date.now(),
       };
 
+      resetRoomTrackers(updated.tod.completedCount);
       setJoinError(null);
       setLocalPlayerId(playerId);
       setIsHost(false);
@@ -508,6 +668,7 @@ export default function App() {
               ...cached,
               chatMessages: Array.isArray(cached.chatMessages) ? cached.chatMessages : [],
             };
+      resetRoomTrackers(nextRoom.tod.completedCount);
       setRoom(nextRoom);
       setHomeMode(nextRoom.mode);
       attachSync({
@@ -520,6 +681,7 @@ export default function App() {
       });
       syncRef.current?.publishState(nextRoom);
     } else {
+      resetRoomTrackers(0);
       const placeholder = createInitialRoomState({
         roomCode: code,
         mode: homeMode,
@@ -539,22 +701,15 @@ export default function App() {
   };
 
   const handleLeaveRoom = async () => {
-    if (room && firebaseUser) {
-      // Save earned session score to persistent user profile if points > 0
-      const me = room.players.find((p) => p.id === localPlayerId);
-      if (userProfile && me && me.score > 0) {
-        recordUserSessionStats(firebaseUser.uid, userProfile, me.score)
-          .then((updated) => setUserProfile(updated))
-          .catch(() => {});
-      }
-      leaveCloudRoom({ roomCode: room.roomCode, uid: firebaseUser.uid }).catch(() => {});
+    if (room) {
+      leaveCloudRoom({ roomCode: room.roomCode, profileId }).catch(() => {});
     }
 
     teardownSync();
+    resetRoomTrackers(0);
     setChatOpen(false);
     setUnreadChatCount(0);
     setCloudMessages([]);
-    setCloudMemberUids([]);
     setRoom(null);
     setIsHost(false);
     setLocalPlayerId('');
@@ -604,19 +759,18 @@ export default function App() {
   }) => {
     if (!room) return;
     const messageId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const senderKey = room.connectionMode === 'passplay' ? sender.id : profileId;
     const item: ChatMessageItem = {
       id: messageId,
-      senderId: sender.id,
-      senderUid: firebaseUser?.uid,
+      senderId: senderKey,
       senderName: sender.name.slice(0, 24),
       senderAvatar: sender.avatar.slice(0, 12),
       text: text.trim().slice(0, 400),
       kind,
       createdAt: Date.now(),
-      source: cloudChatConnected && firebaseUser ? 'cloud' : 'local',
+      source: cloudChatConnected ? 'cloud' : 'local',
     };
 
-    // Immediate optimistic local + BroadcastChannel/WebRTC broadcast
     seenMsgIdsRef.current.add(messageId);
     updateRoom((prev) => ({
       ...prev,
@@ -624,18 +778,18 @@ export default function App() {
     }));
     syncRef.current?.sendChatMessage(item);
 
-    // Real-time cloud persistence via Firestore when signed in
-    if (firebaseUser && cloudChatConnected) {
+    // Track live chat milestone
+    recordMilestone({ messagesSent: 1 });
+
+    if (cloudChatConnected) {
       sendCloudChatMessage({
         roomCode: room.roomCode,
         messageId,
-        senderUid: firebaseUser.uid,
+        senderId: senderKey,
         senderName: item.senderName,
         senderAvatar: item.senderAvatar,
         text: item.text,
         kind: item.kind,
-        participantUids:
-          cloudMemberUids.length > 0 ? cloudMemberUids : [firebaseUser.uid],
       }).catch((err) => {
         console.warn('[BondBox Cloud Chat] Send failed, kept in local room sync:', err);
       });
@@ -725,6 +879,7 @@ export default function App() {
 
   const activeMode = room?.mode ?? homeMode;
   const theme = getModeTheme(activeMode);
+  const unlockedMilestoneCount = userProfile.unlockedAchievements.length;
 
   const navItems: Array<{ id: GameId; label: string }> = [
     { id: 'hub', label: 'Lobby' },
@@ -820,7 +975,7 @@ export default function App() {
             </nav>
           )}
 
-          {/* Zone 3: Sound Mute, Theme Toggle & Google Account */}
+          {/* Zone 3: Sound Mute, Theme Toggle & Profile / Achievements Button */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
@@ -854,24 +1009,16 @@ export default function App() {
               type="button"
               onClick={() => {
                 sfx.click();
-                setAuthError(null);
-                setAuthModalOpen(true);
+                setProfileModalOpen(true);
               }}
-              className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                userProfile ? theme.secondaryBtn : theme.primaryBtn
-              }`}
+              aria-label="Open player profile and achievements"
+              className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${theme.secondaryBtn}`}
             >
-              {userProfile ? (
-                <>
-                  <span className="text-base leading-none">{userProfile.avatar}</span>
-                  <span className="max-w-[84px] truncate">{userProfile.displayName}</span>
-                </>
-              ) : (
-                <>
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In</span>
-                </>
-              )}
+              <span className="text-base leading-none">{userProfile.avatar}</span>
+              <span className="max-w-[84px] truncate">{userProfile.displayName}</span>
+              <span className="hidden sm:inline font-mono text-[11px] tabular-nums text-stone-500 dark:text-slate-400">
+                · {unlockedMilestoneCount}/{ACHIEVEMENTS.length}
+              </span>
             </button>
           </div>
         </div>
@@ -887,10 +1034,7 @@ export default function App() {
           joinError={joinError}
           onClearJoinError={() => setJoinError(null)}
           userProfile={userProfile}
-          onOpenAuthModal={() => {
-            setAuthError(null);
-            setAuthModalOpen(true);
-          }}
+          onOpenProfileModal={() => setProfileModalOpen(true)}
         />
       ) : (
         <>
@@ -963,21 +1107,17 @@ export default function App() {
             />
           )}
 
-          {/* Live In-Game Room Chat Drawer (available across lobby & all 5 games) */}
+          {/* Live In-Game Room Chat Drawer */}
           <RoomChatDrawer
             room={room}
             messages={mergedMessages}
             localPlayerId={localPlayerId}
-            signedInUid={firebaseUser?.uid ?? null}
+            profileId={profileId}
             cloudConnected={cloudChatConnected}
             isOpen={chatOpen}
-            unreadCount={Number(unreadChatCount)}
+            unreadCount={unreadChatCount}
             onOpenChange={setChatOpen}
             onSendMessage={handleSendChatMessage}
-            onOpenAuthModal={() => {
-              setAuthError(null);
-              setAuthModalOpen(true);
-            }}
           />
         </>
       )}
@@ -985,16 +1125,21 @@ export default function App() {
       {/* Synced Floating Emoji Reactions */}
       <FloatingReactionsOverlay reactions={reactions} />
 
-      {/* Google Login & Player Profile Modal */}
-      <AuthModal
-        isOpen={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
+      {/* Achievement Unlocked Notification Toast */}
+      <AchievementToast
+        achievement={activeToast}
+        mode={activeMode}
+        onDismiss={() => setToastQueue((q) => q.slice(1))}
+        onOpenProfile={() => setProfileModalOpen(true)}
+      />
+
+      {/* Profile Card & Milestones Modal */}
+      <ProfileModal
+        isOpen={profileModalOpen}
+        onClose={() => setProfileModalOpen(false)}
         mode={activeMode}
         profile={userProfile}
-        authLoading={authLoading}
-        authError={authError}
-        onSignInGoogle={handleSignInGoogle}
-        onSignOut={handleSignOut}
+        cloudSynced={profileCloudSynced}
         onSaveProfile={handleSaveProfile}
       />
     </div>

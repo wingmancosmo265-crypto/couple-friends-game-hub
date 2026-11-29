@@ -3,7 +3,6 @@ import {
   ArrowRight,
   Globe,
   Heart,
-  LogIn,
   MonitorSmartphone,
   Smartphone,
   Users,
@@ -33,8 +32,8 @@ interface HomeScreenProps {
   }) => void;
   joinError: string | null;
   onClearJoinError: () => void;
-  userProfile: UserProfileData | null;
-  onOpenAuthModal: () => void;
+  userProfile: UserProfileData;
+  onOpenProfileModal: () => void;
 }
 
 export function HomeScreen({
@@ -45,11 +44,13 @@ export function HomeScreen({
   joinError,
   onClearJoinError,
   userProfile,
-  onOpenAuthModal,
+  onOpenProfileModal,
 }: HomeScreenProps) {
   const [actionTab, setActionTab] = useState<'create' | 'join'>('create');
-  const [nickname, setNickname] = useState(userProfile?.displayName ?? '');
-  const [avatar, setAvatar] = useState(userProfile?.avatar ?? (selectedMode === 'couples' ? '🦊' : '⚡'));
+  const [nickname, setNickname] = useState(
+    userProfile.displayName === 'Player' ? '' : userProfile.displayName
+  );
+  const [avatar, setAvatar] = useState(userProfile.avatar);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>('passplay');
   const [joinCode, setJoinCode] = useState('');
   const [joinTransport, setJoinTransport] = useState<'local' | 'webrtc'>('local');
@@ -57,11 +58,11 @@ export function HomeScreen({
   const [friendsImgFailed, setFriendsImgFailed] = useState(false);
 
   useEffect(() => {
-    if (userProfile) {
+    if (userProfile.displayName !== 'Player') {
       setNickname((prev) => (prev.trim() ? prev : userProfile.displayName));
-      setAvatar(userProfile.avatar);
     }
-  }, [userProfile]);
+    setAvatar(userProfile.avatar);
+  }, [userProfile.displayName, userProfile.avatar]);
 
   const theme = getModeTheme(selectedMode);
 
@@ -268,39 +269,27 @@ export function HomeScreen({
           id="room-studio"
           className={`lg:col-span-5 rounded-3xl p-6 sm:p-7 shadow-sm ${theme.surface}`}
         >
-          {/* Account status strip inside Room Studio */}
+          {/* Player Profile & Milestones strip inside Room Studio */}
           <div className="flex items-center justify-between gap-2 pb-4 mb-4 border-b border-stone-100 dark:border-slate-800/80 text-xs">
-            {userProfile ? (
-              <>
-                <span className="text-stone-600 dark:text-slate-300 truncate">
-                  Signed in as <strong className="text-stone-900 dark:text-white">{userProfile.avatar} {userProfile.displayName}</strong> · {userProfile.totalScore} pts
-                </span>
-                <button
-                  type="button"
-                  onClick={onOpenAuthModal}
-                  className={`font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
-                >
-                  Edit Profile
-                </button>
-              </>
-            ) : (
-              <>
-                <span className="text-stone-500 dark:text-slate-400">
-                  Play as guest or sign in for cloud chat &amp; stats
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sfx.click();
-                    onOpenAuthModal();
-                  }}
-                  className={`font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
-                >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In</span>
-                </button>
-              </>
-            )}
+            <span className="text-stone-600 dark:text-slate-300 truncate">
+              <strong className="text-stone-900 dark:text-white">
+                {userProfile.avatar} {userProfile.displayName}
+              </strong>
+              {' · '}
+              <span className="tabular-nums">{userProfile.unlockedAchievements.length}/10 milestones</span>
+              {' · '}
+              <span className="tabular-nums">{userProfile.totalScore} pts</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                sfx.click();
+                onOpenProfileModal();
+              }}
+              className={`font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
+            >
+              Profile Card
+            </button>
           </div>
 
           {/* Segmented Create / Join Control */}
