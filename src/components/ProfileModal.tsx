@@ -12,7 +12,10 @@ import {
   Heart,
   Loader2,
   Lock,
+  LogIn,
+  LogOut,
   MessageCircle,
+  ShieldCheck,
   Sparkles,
   Trophy,
   User as UserIcon,
@@ -21,7 +24,7 @@ import {
 import { ACHIEVEMENTS, type AchievementDefinition } from '../data/achievements';
 import { AVATAR_OPTIONS } from '../data/prompts';
 import { sfx } from '../lib/sound';
-import type { AchievementId, GroupMode, UserProfileData } from '../types';
+import type { AchievementId, AuthUserSummary, GroupMode, UserProfileData } from '../types';
 import { getModeTheme } from './ThemeHelpers';
 
 interface ProfileModalProps {
@@ -30,6 +33,10 @@ interface ProfileModalProps {
   mode: GroupMode;
   profile: UserProfileData;
   cloudSynced: boolean;
+  authUser?: AuthUserSummary | null;
+  signingOut?: boolean;
+  onOpenLogin?: () => void;
+  onSignOut?: () => Promise<void>;
   onSaveProfile: (updates: {
     displayName: string;
     avatar: string;
@@ -68,6 +75,10 @@ export function ProfileModal({
   mode,
   profile,
   cloudSynced,
+  authUser = null,
+  signingOut = false,
+  onOpenLogin,
+  onSignOut,
   onSaveProfile,
 }: ProfileModalProps) {
   const theme = getModeTheme(mode);
@@ -77,15 +88,17 @@ export function ProfileModal({
   const [favoriteMode, setFavoriteMode] = useState<GroupMode>(profile.favoriteMode);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [photoFailed, setPhotoFailed] = useState(false);
 
   useEffect(() => {
     setDisplayName(profile.displayName);
     setAvatar(profile.avatar);
     setFavoriteMode(profile.favoriteMode);
+    setPhotoFailed(false);
     if (isOpen) {
       setActiveTab('achievements');
     }
-  }, [profile, isOpen]);
+  }, [profile, isOpen, authUser?.photoURL]);
 
   if (!isOpen) return null;
 
@@ -128,19 +141,41 @@ export function ProfileModal({
         {/* Top Profile Card Header */}
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
-            <div
-              className={`w-12 h-12 rounded-2xl flex items-center justify-center text-2xl shrink-0 ${theme.accentSoftBg}`}
-            >
-              {profile.avatar}
+            <div className="relative shrink-0">
+              {authUser?.photoURL && !photoFailed ? (
+                <>
+                  <img
+                    src={authUser.photoURL}
+                    alt={`${profile.displayName} Google avatar`}
+                    referrerPolicy="no-referrer"
+                    onError={() => setPhotoFailed(true)}
+                    className="w-12 h-12 rounded-2xl object-cover ring-2 ring-stone-200 dark:ring-slate-700"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-1 -right-1 w-6 h-6 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 flex items-center justify-center text-xs shadow-xs"
+                  >
+                    {profile.avatar}
+                  </span>
+                </>
+              ) : (
+                <div
+                  className={`w-12 h-12 rounded-2xl flex items-center justify-center text-2xl ${theme.accentSoftBg}`}
+                >
+                  {profile.avatar}
+                </div>
+              )}
             </div>
             <div className="min-w-0">
               <h2 className="font-display text-xl font-extrabold leading-tight truncate">
                 {profile.displayName}
               </h2>
               <p className="text-xs text-stone-500 dark:text-slate-400 truncate mt-0.5">
-                {cloudSynced
-                  ? 'Synced to cloud · Persisted across sessions'
-                  : 'Saved on this device · Syncing with cloud'}
+                {authUser
+                  ? `${authUser.email || 'Google Account'} · Synced across devices`
+                  : cloudSynced
+                    ? 'Guest profile · Saved on this device & cloud'
+                    : 'Guest profile · Saved on this device'}
               </p>
             </div>
           </div>
@@ -153,6 +188,70 @@ export function ProfileModal({
           >
             <X className="w-5 h-5" />
           </button>
+        </div>
+
+        {/* Account Authentication Bar */}
+        <div
+          className={`rounded-2xl px-4 py-3 flex items-center justify-between gap-3 ${theme.surfaceSubtle}`}
+        >
+          {authUser ? (
+            <>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck className={`w-4 h-4 shrink-0 ${theme.accentText}`} />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-stone-900 dark:text-white truncate">
+                    Signed in with Google
+                  </div>
+                  <div className="text-[11px] text-stone-500 dark:text-slate-400 truncate">
+                    Achievements &amp; match history sync automatically
+                  </div>
+                </div>
+              </div>
+              {onSignOut && (
+                <button
+                  type="button"
+                  disabled={signingOut}
+                  onClick={async () => {
+                    sfx.click();
+                    await onSignOut();
+                  }}
+                  className="min-h-[36px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer bg-white dark:bg-slate-900 text-stone-700 dark:text-slate-200 border border-stone-200 dark:border-slate-700 hover:bg-stone-100 dark:hover:bg-slate-800 disabled:opacity-60 transition-colors"
+                >
+                  {signingOut ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <LogOut className="w-3.5 h-3.5" />
+                  )}
+                  <span>{signingOut ? 'Signing out...' : 'Sign Out'}</span>
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-stone-900 dark:text-white">
+                  Playing as Guest
+                </div>
+                <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                  Sign in with Google to keep progress on every device
+                </div>
+              </div>
+              {onOpenLogin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.click();
+                    onClose();
+                    onOpenLogin();
+                  }}
+                  className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-all ${theme.primaryBtn}`}
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         {/* Profile Tabs */}

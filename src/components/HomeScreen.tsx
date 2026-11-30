@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { AVATAR_OPTIONS } from '../data/prompts';
 import { sfx } from '../lib/sound';
-import type { ConnectionMode, GroupMode, UserProfileData } from '../types';
+import type { AuthUserSummary, ConnectionMode, GroupMode, UserProfileData } from '../types';
 import { getModeTheme } from './ThemeHelpers';
 
 const COUPLES_ART = '/src/assets/images/couples_mode_art_1795938761433.jpg';
@@ -36,6 +36,8 @@ interface HomeScreenProps {
   onClearJoinError: () => void;
   userProfile: UserProfileData;
   onOpenProfileModal: () => void;
+  authUser?: AuthUserSummary | null;
+  onOpenLogin?: () => void;
 }
 
 export function HomeScreen({
@@ -48,6 +50,8 @@ export function HomeScreen({
   onClearJoinError,
   userProfile,
   onOpenProfileModal,
+  authUser = null,
+  onOpenLogin,
 }: HomeScreenProps) {
   const [actionTab, setActionTab] = useState<'create' | 'join'>('create');
   const [nickname, setNickname] = useState(
@@ -283,16 +287,30 @@ export function HomeScreen({
               {' · '}
               <span className="tabular-nums">{userProfile.totalScore} pts</span>
             </span>
-            <button
-              type="button"
-              onClick={() => {
-                sfx.click();
-                onOpenProfileModal();
-              }}
-              className={`font-semibold whitespace-nowrap shrink-0 cursor-pointer hover:underline ${theme.accentText}`}
-            >
-              Profile Card
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {!authUser && onOpenLogin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.click();
+                    onOpenLogin();
+                  }}
+                  className="font-semibold whitespace-nowrap cursor-pointer text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white hover:underline"
+                >
+                  Sign In
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  onOpenProfileModal();
+                }}
+                className={`font-semibold whitespace-nowrap cursor-pointer hover:underline ${theme.accentText}`}
+              >
+                Profile Card
+              </button>
+            </div>
           </div>
 
           {/* Segmented Create / Join Control */}

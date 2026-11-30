@@ -1,5 +1,15 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  setPersistence,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
   collection,
   doc,
   getDoc,
@@ -26,6 +36,7 @@ import {
 } from '../data/achievements';
 import type {
   AchievementStatsDelta,
+  AuthUserSummary,
   ChatMessageItem,
   ConnectionMode,
   FloatingReaction,
@@ -38,6 +49,12 @@ import type {
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+
+// Persist Google sign-in sessions reliably across browser refreshes
+setPersistence(auth, browserLocalPersistence).catch(() => {
+  // Fallback to default persistence if browser storage is restricted
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -52,6 +69,19 @@ export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+    tenantId: string | null | undefined;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  };
 }
 
 export function handleFirestoreError(
@@ -61,6 +91,20 @@ export function handleFirestoreError(
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData.map((provider) => ({
+          providerId: provider.providerId,
+          displayName: provider.displayName,
+          email: provider.email,
+          photoUrl: provider.photoURL,
+        })) || [],
+    },
     operationType,
     path,
   };
@@ -82,7 +126,7 @@ testConnection();
 
 // Blueprint-synchronized validators & sanitizers
 const ROOM_CODE_REGEX = /^[A-Z0-9]{4,8}$/;
-const PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{24,64}$/;
+const PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{20,64}$/;
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
 const PROFILE_ID_STORAGE_KEY = 'bondbox_profile_id_v1';
@@ -410,6 +454,185 @@ export async function persistAchievementStats(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+// ==================== FIREBASE AUTHENTICATION (GOOGLE SIGN-IN) ====================
+
+export function toAuthUserSummary(user: User): AuthUserSummary {
+  const fallbackName = user.email ? user.email.split('@')[0] : 'Player';
+  return {
+    uid: user.uid,
+    displayName: clampString(user.displayName || fallbackName, 60, 'Player'),
+    email: clampString(user.email || '', 120, ''),
+    photoURL: (user.photoURL || '').trim().slice(0, 500),
+    emailVerified: Boolean(user.emailVerified),
+  };
+}
+
+export function mapAuthErrorMessage(error: unknown): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  switch (code) {
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
+    case 'auth/popup-closed-by-user':
+      return 'Sign-in was canceled before completion. Click Continue with Google to try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Another sign-in window is already open. Please finish signing in there or try again.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for Google Sign-In yet. Please open the app from its hosted URL.';
+    case 'auth/network-request-failed':
+      return 'Network error while connecting to Google Sign-In. Check your internet connection and retry.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in method.';
+    default:
+      return error instanceof Error && error.message
+        ? error.message
+        : 'Unable to sign in right now. Please try again.';
+  }
+}
+
+export async function syncAuthenticatedUserDoc(user: User): Promise<void> {
+  if (!user.uid || !user.email || !user.emailVerified) return;
+  const path = `users/${user.uid}`;
+  const ref = doc(db, 'users', user.uid);
+  const summary = toAuthUserSummary(user);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        displayName: summary.displayName,
+        email: summary.email,
+        photoURL: summary.photoURL,
+        lastLoginAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        uid: user.uid,
+        displayName: summary.displayName,
+        email: summary.email,
+        photoURL: summary.photoURL,
+        lastLoginAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.warn(`[BondBox Auth] Could not sync ${path} account doc:`, error);
+  }
+}
+
+export async function signInWithGoogle(): Promise<AuthUserSummary> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const credential = await signInWithPopup(auth, provider);
+  const user = credential.user;
+  await syncAuthenticatedUserDoc(user);
+  return toAuthUserSummary(user);
+}
+
+export async function signOutUser(): Promise<void> {
+  await signOut(auth);
+}
+
+export function subscribeAuthState(
+  callback: (user: AuthUserSummary | null) => void
+): Unsubscribe {
+  return onAuthStateChanged(auth, (firebaseUser) => {
+    if (!firebaseUser) {
+      callback(null);
+      return;
+    }
+    syncAuthenticatedUserDoc(firebaseUser).catch(() => {});
+    callback(toAuthUserSummary(firebaseUser));
+  });
+}
+
+export async function loadAndSyncAuthPlayerProfile(
+  authUser: AuthUserSummary,
+  guestProfile: UserProfileData
+): Promise<UserProfileData> {
+  const preferredName = clampString(
+    authUser.displayName || guestProfile.displayName || 'Player',
+    40,
+    'Player'
+  );
+  const loaded = await loadOrCreatePlayerProfile(authUser.uid, {
+    displayName: preferredName,
+    avatar: guestProfile.avatar || '🦊',
+    favoriteMode: guestProfile.favoriteMode || 'couples',
+  });
+
+  // Carry over any higher guest stats/achievements monotonically on sign-in
+  const mergedStats = {
+    gamesPlayed: Math.max(loaded.gamesPlayed, guestProfile.gamesPlayed),
+    totalScore: Math.max(loaded.totalScore, guestProfile.totalScore),
+    quizzesWon: Math.max(loaded.quizzesWon, guestProfile.quizzesWon),
+    ticTacToeWins: Math.max(loaded.ticTacToeWins, guestProfile.ticTacToeWins),
+    wyrMatches: Math.max(loaded.wyrMatches, guestProfile.wyrMatches),
+    truthsDaresCompleted: Math.max(
+      loaded.truthsDaresCompleted,
+      guestProfile.truthsDaresCompleted
+    ),
+    twoTruthsBluffs: Math.max(loaded.twoTruthsBluffs, guestProfile.twoTruthsBluffs),
+    messagesSent: Math.max(loaded.messagesSent, guestProfile.messagesSent),
+  };
+
+  const combinedAchievements = sanitizeAchievementIds([
+    ...loaded.unlockedAchievements,
+    ...guestProfile.unlockedAchievements,
+  ]);
+  const { unlockedIds } = evaluateAchievements(mergedStats, combinedAchievements);
+
+  const statsImproved =
+    mergedStats.gamesPlayed > loaded.gamesPlayed ||
+    mergedStats.totalScore > loaded.totalScore ||
+    mergedStats.quizzesWon > loaded.quizzesWon ||
+    mergedStats.ticTacToeWins > loaded.ticTacToeWins ||
+    mergedStats.wyrMatches > loaded.wyrMatches ||
+    mergedStats.truthsDaresCompleted > loaded.truthsDaresCompleted ||
+    mergedStats.twoTruthsBluffs > loaded.twoTruthsBluffs ||
+    mergedStats.messagesSent > loaded.messagesSent ||
+    unlockedIds.length > loaded.unlockedAchievements.length;
+
+  let finalDisplayName = loaded.displayName;
+  if (finalDisplayName === 'Player' && preferredName !== 'Player') {
+    finalDisplayName = preferredName;
+    try {
+      await updatePlayerProfilePreferences(authUser.uid, {
+        displayName: finalDisplayName,
+        avatar: loaded.avatar,
+        favoriteMode: loaded.favoriteMode,
+      });
+    } catch {
+      // Non-blocking name sync
+    }
+  }
+
+  if (statsImproved && PROFILE_ID_REGEX.test(authUser.uid)) {
+    try {
+      await updateDoc(doc(db, 'profiles', authUser.uid), {
+        ...mergedStats,
+        unlockedAchievements: unlockedIds,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      console.warn('[BondBox Auth] Could not merge guest stats into account profile:', error);
+    }
+  }
+
+  const finalProfile: UserProfileData = {
+    ...loaded,
+    displayName: finalDisplayName,
+    ...mergedStats,
+    unlockedAchievements: unlockedIds,
+  };
+  writeCachedProfile(finalProfile);
+  return finalProfile;
 }
 
 // ==================== CROSS-DEVICE CLOUD ROOM SYNC (FIRESTORE) ====================

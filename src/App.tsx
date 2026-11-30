@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Moon, Sun, Volume2, VolumeX } from 'lucide-react';
+import { LogIn, Moon, Sun, Volume2, VolumeX } from 'lucide-react';
 import { AchievementToast } from './components/AchievementToast';
 import { FloatingReactionsOverlay } from './components/FloatingReactionsOverlay';
 import { HomeScreen } from './components/HomeScreen';
+import { LoginModal } from './components/LoginModal';
 import { PlayerJoinToast, type PlayerActivityNotice } from './components/PlayerJoinToast';
 import { ProfileModal } from './components/ProfileModal';
 import { RoomChatDrawer } from './components/RoomChatDrawer';
@@ -26,12 +27,15 @@ import {
   getOrCreateLocalProfileId,
   joinCloudRoom,
   leaveCloudRoom,
+  loadAndSyncAuthPlayerProfile,
   loadOrCreatePlayerProfile,
   persistAchievementStats,
   publishCloudRoomState,
   readCachedProfile,
   sendCloudChatMessage,
   sendCloudReaction,
+  signOutUser,
+  subscribeAuthState,
   subscribeCloudChat,
   subscribeCloudRoom,
   updatePlayerProfilePreferences,
@@ -48,6 +52,7 @@ import {
 import { getSoundMuted, setSoundMuted, sfx } from './lib/sound';
 import type {
   AchievementStatsDelta,
+  AuthUserSummary,
   ChatMessageItem,
   ConnectionMode,
   FloatingReaction,
@@ -80,10 +85,16 @@ export default function App() {
     Boolean(readHubRoomCodeFromUrl())
   );
 
-  // Login-free persistent Firebase Profile & Achievements state
-  const [profileId] = useState<string>(() => getOrCreateLocalProfileId());
+  // Persistent Firebase Authentication & Profile / Achievements state
+  const [guestProfileId] = useState<string>(() => getOrCreateLocalProfileId());
+  const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
+  const [loginModalOpen, setLoginModalOpen] = useState<boolean>(false);
+  const [signingOut, setSigningOut] = useState<boolean>(false);
+  const [headerPhotoFailed, setHeaderPhotoFailed] = useState<boolean>(false);
+  const profileId = authUser ? authUser.uid : guestProfileId;
+
   const [userProfile, setUserProfile] = useState<UserProfileData>(() =>
-    readCachedProfile(profileId)
+    readCachedProfile(guestProfileId)
   );
   const [profileCloudSynced, setProfileCloudSynced] = useState<boolean>(false);
   const [profileModalOpen, setProfileModalOpen] = useState<boolean>(false);
@@ -111,6 +122,7 @@ export default function App() {
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
   const seenReactionIdsRef = useRef<Set<string>>(new Set());
   const userProfileRef = useRef<UserProfileData>(userProfile);
+  const guestProfileSnapshotRef = useRef<UserProfileData>(userProfile);
   const persistChainRef = useRef<Promise<void>>(Promise.resolve());
   const roomCloudChainRef = useRef<Promise<void>>(Promise.resolve());
   const latestRoomUpdatedAtRef = useRef<number>(0);
@@ -126,7 +138,19 @@ export default function App() {
 
   useEffect(() => {
     userProfileRef.current = userProfile;
-  }, [userProfile]);
+    if (!authUser && userProfile.profileId === guestProfileId) {
+      guestProfileSnapshotRef.current = userProfile;
+    }
+  }, [userProfile, authUser, guestProfileId]);
+
+  // Subscribe to Firebase Auth Google sign-in state
+  useEffect(() => {
+    const unsubscribe = subscribeAuthState((user) => {
+      setHeaderPhotoFailed(false);
+      setAuthUser(user);
+    });
+    return () => unsubscribe();
+  }, []);
 
   // Desktop keyboard shortcuts: 't' toggles theme, 'm' toggles sound mute/unmute
   useEffect(() => {
@@ -290,19 +314,40 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Hydrate persistent Firebase player profile automatically on mount (no login required)
+  // Hydrate persistent Firebase player profile on mount and whenever Google Auth state changes
   useEffect(() => {
     let cancelled = false;
+    setProfileCloudSynced(false);
+
     (async () => {
       try {
-        const cached = userProfileRef.current;
-        const loaded = await loadOrCreatePlayerProfile(profileId, {
-          displayName: cached.displayName,
-          avatar: cached.avatar,
-          favoriteMode: cached.favoriteMode,
+        if (authUser) {
+          const loaded = await loadAndSyncAuthPlayerProfile(
+            authUser,
+            guestProfileSnapshotRef.current
+          );
+          if (cancelled) return;
+          userProfileRef.current = loaded;
+          setUserProfile(loaded);
+          setProfileCloudSynced(true);
+          setHomeMode((prev) => (room ? prev : loaded.favoriteMode));
+          return;
+        }
+
+        const cachedGuest = readCachedProfile(guestProfileId);
+        if (!cancelled) {
+          userProfileRef.current = cachedGuest;
+          setUserProfile(cachedGuest);
+        }
+
+        const loaded = await loadOrCreatePlayerProfile(guestProfileId, {
+          displayName: cachedGuest.displayName,
+          avatar: cachedGuest.avatar,
+          favoriteMode: cachedGuest.favoriteMode,
         });
         if (cancelled) return;
         userProfileRef.current = loaded;
+        guestProfileSnapshotRef.current = loaded;
         setUserProfile(loaded);
         setProfileCloudSynced(true);
         setHomeMode((prev) => (room ? prev : loaded.favoriteMode));
@@ -310,11 +355,12 @@ export default function App() {
         console.warn('[BondBox Profile] Cloud hydration fell back to local cache:', err);
       }
     })();
+
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profileId]);
+  }, [authUser, guestProfileId]);
 
   // ==================== AUTOMATIC GAME MILESTONE WATCHERS ====================
 
@@ -712,6 +758,19 @@ export default function App() {
       setProfileCloudSynced(true);
     } catch (err) {
       console.warn('[BondBox Profile] Could not sync preferences to cloud:', err);
+    }
+  };
+
+  const handleSignOut = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOutUser();
+      setProfileModalOpen(false);
+    } catch (err) {
+      console.warn('[BondBox Auth] Sign out failed:', err);
+    } finally {
+      setSigningOut(false);
     }
   };
 
@@ -1295,6 +1354,21 @@ export default function App() {
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
+            {!authUser && (
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  setLoginModalOpen(true);
+                }}
+                aria-label="Sign in with Google"
+                className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer ${theme.primaryBtn}`}
+              >
+                <LogIn className="w-3.5 h-3.5 shrink-0" />
+                <span>Sign In</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => {
@@ -1304,7 +1378,17 @@ export default function App() {
               aria-label="Open player profile and achievements"
               className={`min-h-[40px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${theme.secondaryBtn}`}
             >
-              <span className="text-base leading-none">{userProfile.avatar}</span>
+              {authUser?.photoURL && !headerPhotoFailed ? (
+                <img
+                  src={authUser.photoURL}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setHeaderPhotoFailed(true)}
+                  className="w-5 h-5 rounded-full object-cover shrink-0 ring-1 ring-emerald-500/70"
+                />
+              ) : (
+                <span className="text-base leading-none">{userProfile.avatar}</span>
+              )}
               <span className="max-w-[84px] truncate">{userProfile.displayName}</span>
               <span className="hidden sm:inline font-mono text-[11px] tabular-nums text-stone-500 dark:text-slate-400">
                 · {unlockedMilestoneCount}/{ACHIEVEMENTS.length}
@@ -1334,6 +1418,8 @@ export default function App() {
             onClearJoinError={() => setJoinError(null)}
             userProfile={userProfile}
             onOpenProfileModal={() => setProfileModalOpen(true)}
+            authUser={authUser}
+            onOpenLogin={() => setLoginModalOpen(true)}
           />
         )
       ) : (
@@ -1447,7 +1533,18 @@ export default function App() {
         mode={activeMode}
         profile={userProfile}
         cloudSynced={profileCloudSynced}
+        authUser={authUser}
+        signingOut={signingOut}
+        onOpenLogin={() => setLoginModalOpen(true)}
+        onSignOut={handleSignOut}
         onSaveProfile={handleSaveProfile}
+      />
+
+      {/* Google Sign-In Modal */}
+      <LoginModal
+        isOpen={loginModalOpen}
+        onClose={() => setLoginModalOpen(false)}
+        mode={activeMode}
       />
     </div>
   );
