@@ -79,6 +79,7 @@ export function createInitialRoomState(params: {
     updatedAt: now,
     quiz: {
       phase: 'setup',
+      quizMasterId: hostPlayer.id,
       title: starterQuiz.title,
       timerSeconds: 20,
       questions: starterQuiz.questions,

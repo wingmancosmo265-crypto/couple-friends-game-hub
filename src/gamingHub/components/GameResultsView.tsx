@@ -1,4 +1,4 @@
-import { ArrowLeft, Heart, RotateCcw, Sparkles, Trophy } from 'lucide-react';
+import { Heart, LayoutGrid, LogOut, RotateCcw, Sparkles, Trophy } from 'lucide-react';
 import { getModeTheme } from '../../components/ThemeHelpers';
 import { sfx } from '../../lib/sound';
 import { rankPlayers } from '../engine/scoring';
@@ -9,24 +9,24 @@ interface GameResultsViewProps {
   game: HubGameMeta;
   players: HubPlayer[];
   localPlayerId: string;
-  isHost: boolean;
   playMode: 'online' | 'passplay';
+  roomCode: string;
   summary: HubGameResultSummary;
   onRematch: () => void;
-  onBackToCatalogue: () => void;
-  onBackToLobby?: () => void;
+  onSwitchGame: () => void;
+  onLeaveRoom: () => void;
 }
 
 export function GameResultsView({
   game,
   players,
   localPlayerId,
-  isHost,
   playMode,
+  roomCode,
   summary,
   onRematch,
-  onBackToCatalogue,
-  onBackToLobby,
+  onSwitchGame,
+  onLeaveRoom,
 }: GameResultsViewProps) {
   const theme = getModeTheme(hubCategoryToGroupMode(game.category));
   const ranked = rankPlayers(players);
@@ -45,7 +45,7 @@ export function GameResultsView({
 
         <div className="space-y-1.5">
           <p className={`text-xs font-semibold uppercase tracking-wider ${theme.accentText}`}>
-            {game.title} · Final Results
+            {game.title} · Final Results · {playMode === 'online' ? `Room ${roomCode}` : 'Pass & Play Crew'}
           </p>
           <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-stone-900 dark:text-white">
             {summary.headline}
@@ -75,7 +75,7 @@ export function GameResultsView({
 
       {/* Final Standings */}
       <div className={`rounded-2xl p-5 sm:p-6 space-y-4 ${theme.surface}`}>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="font-display text-lg font-bold text-stone-900 dark:text-white">
             Final Standings
           </h3>
@@ -96,7 +96,7 @@ export function GameResultsView({
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <span
-                    className={`w-7 h-7 rounded-lg font-mono text-xs font-bold flex items-center justify-center shrink-0 ${
+                    className={`w-7 h-7 rounded-lg font-mono text-xs font-bold flex items-center justify-center shrink-0 tabular-nums ${
                       index === 0
                         ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
                         : 'bg-stone-100 text-stone-600 dark:bg-slate-800 dark:text-slate-300'
@@ -142,44 +142,51 @@ export function GameResultsView({
         </div>
       )}
 
-      {/* Actions */}
-      <div className="flex flex-wrap items-center justify-center gap-3">
-        {(playMode === 'passplay' || isHost) && (
+      {/* Actions — Stay connected in the same room by default */}
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
             onClick={() => {
               sfx.click();
               onRematch();
             }}
-            className={`min-h-[48px] px-6 rounded-xl font-semibold text-sm flex items-center gap-2 cursor-pointer ${theme.primaryBtn}`}
+            className={`min-h-[48px] px-6 rounded-xl font-semibold text-sm flex items-center gap-2 cursor-pointer whitespace-nowrap ${theme.primaryBtn}`}
           >
             <RotateCcw className="w-4 h-4" />
             <span>Play Rematch</span>
           </button>
-        )}
-        {playMode === 'online' && onBackToLobby && (
+
           <button
             type="button"
             onClick={() => {
               sfx.click();
-              onBackToLobby();
+              onSwitchGame();
             }}
-            className={`min-h-[48px] px-5 rounded-xl font-semibold text-sm cursor-pointer ${theme.secondaryBtn}`}
+            className={`min-h-[48px] px-6 rounded-xl font-semibold text-sm flex items-center gap-2 cursor-pointer whitespace-nowrap ${theme.secondaryBtn}`}
           >
-            Room Lobby
+            <LayoutGrid className="w-4 h-4" />
+            <span>Pick Another Game</span>
           </button>
-        )}
-        <button
-          type="button"
-          onClick={() => {
-            sfx.click();
-            onBackToCatalogue();
-          }}
-          className={`min-h-[48px] px-5 rounded-xl font-semibold text-sm flex items-center gap-2 cursor-pointer ${theme.secondaryBtn}`}
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>All 26 Games</span>
-        </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              sfx.click();
+              onLeaveRoom();
+            }}
+            className="min-h-[48px] px-4 rounded-xl font-semibold text-sm flex items-center gap-2 text-stone-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:bg-stone-100 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>{playMode === 'online' ? 'Leave Room' : 'End Session'}</span>
+          </button>
+        </div>
+
+        <p className="text-center text-xs text-stone-500 dark:text-slate-400">
+          {playMode === 'online'
+            ? `Everyone stays connected in room ${roomCode} when you pick another game.`
+            : 'Your Pass & Play crew stays ready when you pick another game.'}
+        </p>
       </div>
     </div>
   );

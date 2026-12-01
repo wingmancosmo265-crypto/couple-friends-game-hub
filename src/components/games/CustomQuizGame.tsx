@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowLeftRight,
   Check,
   CheckCircle2,
   Clock,
   Edit3,
+  Eye,
   Flame,
   Heart,
   Loader2,
@@ -17,7 +19,7 @@ import {
 } from 'lucide-react';
 import { generateAiQuiz } from '../../lib/aiClient';
 import { sfx } from '../../lib/sound';
-import type { QuizQuestion, RoomState } from '../../types';
+import type { Player, QuizQuestion, RoomState } from '../../types';
 import { getModeTheme } from '../ThemeHelpers';
 
 interface CustomQuizGameProps {
@@ -28,6 +30,18 @@ interface CustomQuizGameProps {
 }
 
 const OPTION_LABELS = ['A', 'B', 'C', 'D'];
+
+function resolveQuizRoles(players: Player[], quizMasterId?: string) {
+  const resolvedMasterId =
+    quizMasterId && players.some((p) => p.id === quizMasterId)
+      ? quizMasterId
+      : players.find((p) => p.isHost)?.id ?? players[0]?.id ?? '';
+  const quizMaster = players.find((p) => p.id === resolvedMasterId) ?? players[0] ?? null;
+  const otherPlayers = players.filter((p) => p.id !== resolvedMasterId);
+  const hasSeparateQuizMaster = otherPlayers.length > 0;
+  const answerers = hasSeparateQuizMaster ? otherPlayers : players;
+  return { resolvedMasterId, quizMaster, answerers, hasSeparateQuizMaster };
+}
 
 export function CustomQuizGame({
   room,
@@ -45,12 +59,21 @@ export function CustomQuizGame({
   const [secondsLeft, setSecondsLeft] = useState<number>(quiz.timerSeconds);
   const lastTickRef = useRef<number>(-1);
 
+  const { resolvedMasterId, quizMaster, answerers, hasSeparateQuizMaster } = useMemo(
+    () => resolveQuizRoles(room.players, quiz.quizMasterId),
+    [room.players, quiz.quizMasterId]
+  );
+
+  const isLocalQuizMaster = !isPassPlay && hasSeparateQuizMaster && localPlayerId === resolvedMasterId;
+  const isLocalWaitingForSetup =
+    !isPassPlay && hasSeparateQuizMaster && localPlayerId !== resolvedMasterId;
+
   const currentQuestion = quiz.questions[quiz.currentIndex];
   const activePassPlayer = isPassPlay
-    ? room.players[quiz.passPlayTurnIndex] ?? room.players[0]
+    ? answerers[quiz.passPlayTurnIndex] ?? answerers[0]
     : null;
   const actingPlayerId = isPassPlay ? activePassPlayer?.id ?? localPlayerId : localPlayerId;
-  const actingPlayer = room.players.find((p) => p.id === actingPlayerId) ?? room.players[0];
+  const actingPlayer = room.players.find((p) => p.id === actingPlayerId) ?? answerers[0] ?? room.players[0];
 
   // Live countdown timer during 'playing' phase
   useEffect(() => {
@@ -75,7 +98,7 @@ export function CustomQuizGame({
         if (isPassPlay) {
           handleLockAnswer(-1, 0);
         } else {
-          // Host or first player reveals when timer expires
+          // Reveal when timer expires
           revealQuestionRound();
         }
       }
@@ -87,18 +110,26 @@ export function CustomQuizGame({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quiz.phase, quiz.questionStartedAt, quiz.timerSeconds, quiz.passPlayReady, quiz.passPlayTurnIndex, isPassPlay]);
 
-  // Auto-reveal in multi-device when everyone has locked in
+  // Auto-reveal in multi-device when all answering players have locked in
   useEffect(() => {
     if (quiz.phase !== 'playing' || isPassPlay) return;
-    const answeredCount = room.players.filter((p) => quiz.answers[p.id] !== undefined).length;
-    if (room.players.length > 0 && answeredCount >= room.players.length) {
+    const answeredCount = answerers.filter((p) => quiz.answers[p.id] !== undefined).length;
+    if (answerers.length > 0 && answeredCount >= answerers.length) {
       const t = window.setTimeout(() => revealQuestionRound(), 450);
       return () => window.clearTimeout(t);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [quiz.answers, quiz.phase, room.players.length, isPassPlay]);
+  }, [quiz.answers, quiz.phase, answerers, isPassPlay]);
 
   // --- Setup Studio Actions ---
+  const setQuizMaster = (playerId: string) => {
+    sfx.click();
+    onUpdateRoom((prev) => ({
+      ...prev,
+      quiz: { ...prev.quiz, quizMasterId: playerId },
+    }));
+  };
+
   const updateQuizTitle = (title: string) => {
     onUpdateRoom((prev) => ({
       ...prev,
@@ -203,24 +234,28 @@ export function CustomQuizGame({
     if (validQuestions.length === 0) return;
     sfx.join();
     lastTickRef.current = -1;
-    onUpdateRoom((prev) => ({
-      ...prev,
-      quiz: {
-        ...prev.quiz,
-        questions: validQuestions,
-        phase: 'playing',
-        currentIndex: 0,
-        questionStartedAt: Date.now(),
-        answers: {},
-        streaks: {},
-        roundPoints: {},
-        totalGamePoints: {},
-        correctCounts: {},
-        passPlayTurnIndex: 0,
-        passPlayReady: false,
-        scoreCommitted: false,
-      },
-    }));
+    onUpdateRoom((prev) => {
+      const { resolvedMasterId: masterId } = resolveQuizRoles(prev.players, prev.quiz.quizMasterId);
+      return {
+        ...prev,
+        quiz: {
+          ...prev.quiz,
+          quizMasterId: masterId,
+          questions: validQuestions,
+          phase: 'playing',
+          currentIndex: 0,
+          questionStartedAt: Date.now(),
+          answers: {},
+          streaks: {},
+          roundPoints: {},
+          totalGamePoints: {},
+          correctCounts: {},
+          passPlayTurnIndex: 0,
+          passPlayReady: false,
+          scoreCommitted: false,
+        },
+      };
+    });
   };
 
   // --- Gameplay Actions ---
@@ -228,12 +263,13 @@ export function CustomQuizGame({
     const q = prev.quiz.questions[prev.quiz.currentIndex];
     if (!q) return prev;
 
+    const { answerers: prevAnswerers } = resolveQuizRoles(prev.players, prev.quiz.quizMasterId);
     const nextStreaks = { ...prev.quiz.streaks };
     const roundPoints: Record<string, number> = {};
     const totalGamePoints = { ...prev.quiz.totalGamePoints };
     const correctCounts = { ...prev.quiz.correctCounts };
 
-    for (const p of prev.players) {
+    for (const p of prevAnswerers) {
       const ans = latestAnswers[p.id];
       const isCorrect = ans && ans.choiceIndex === q.correctIndex;
       if (isCorrect) {
@@ -275,6 +311,7 @@ export function CustomQuizGame({
   const handleLockAnswer = (choiceIndex: number, remainingSeconds = secondsLeft) => {
     const q = currentQuestion;
     if (!q) return;
+    if (isLocalQuizMaster) return;
 
     if (choiceIndex === q.correctIndex) {
       sfx.correct();
@@ -284,6 +321,7 @@ export function CustomQuizGame({
 
     onUpdateRoom((prev) => {
       if (prev.quiz.phase !== 'playing') return prev;
+      const { answerers: prevAnswerers } = resolveQuizRoles(prev.players, prev.quiz.quizMasterId);
       const nextAnswers = {
         ...prev.quiz.answers,
         [actingPlayerId]: {
@@ -294,7 +332,7 @@ export function CustomQuizGame({
 
       if (prev.connectionMode === 'passplay') {
         const nextTurn = prev.quiz.passPlayTurnIndex + 1;
-        if (nextTurn < prev.players.length) {
+        if (nextTurn < prevAnswerers.length) {
           return {
             ...prev,
             quiz: {
@@ -322,6 +360,7 @@ export function CustomQuizGame({
     sfx.click();
     lastTickRef.current = -1;
     onUpdateRoom((prev) => {
+      const { answerers: prevAnswerers } = resolveQuizRoles(prev.players, prev.quiz.quizMasterId);
       const nextIdx = prev.quiz.currentIndex + 1;
       if (nextIdx < prev.quiz.questions.length) {
         return {
@@ -334,20 +373,27 @@ export function CustomQuizGame({
             answers: {},
             roundPoints: {},
             passPlayTurnIndex: 0,
-            passPlayReady: false,
+            // In 2P Pass & Play (1 answerer), keep them right in the flow after Q1 handover
+            passPlayReady: prev.connectionMode === 'passplay' && prevAnswerers.length === 1,
           },
         };
       }
 
-      // Final Results — commit game points into persistent room scores once!
+      // Final Results — score & compatibility are calculated strictly from the answering player(s)!
       sfx.win();
-      const totalPossibleAnswers = prev.quiz.questions.length * Math.max(1, prev.players.length);
-      const totalCorrect = Object.values(prev.quiz.correctCounts).reduce((a, b) => a + b, 0);
-      const quizCompat = Math.round((totalCorrect / totalPossibleAnswers) * 100);
+      const totalPossibleAnswers = prev.quiz.questions.length * Math.max(1, prevAnswerers.length);
+      const totalCorrect = prevAnswerers.reduce(
+        (sum, p) => sum + (prev.quiz.correctCounts[p.id] || 0),
+        0
+      );
+      const quizCompat = Math.round((totalCorrect / Math.max(1, totalPossibleAnswers)) * 100);
       const blendedCompat =
         prev.compatibilitySamples === 0
-          ? Math.max(45, quizCompat)
-          : Math.round((prev.compatibilityScore * prev.compatibilitySamples + quizCompat) / (prev.compatibilitySamples + 1));
+          ? quizCompat
+          : Math.round(
+              (prev.compatibilityScore * prev.compatibilitySamples + quizCompat) /
+                (prev.compatibilitySamples + 1)
+            );
 
       const updatedPlayers = prev.quiz.scoreCommitted
         ? prev.players
@@ -390,8 +436,95 @@ export function CustomQuizGame({
     }));
   };
 
+  const handleSwapRolesAndEdit = () => {
+    sfx.click();
+    onUpdateRoom((prev) => {
+      const { resolvedMasterId: currentMaster } = resolveQuizRoles(
+        prev.players,
+        prev.quiz.quizMasterId
+      );
+      const currIdx = prev.players.findIndex((p) => p.id === currentMaster);
+      const nextMaster =
+        prev.players.length > 1
+          ? prev.players[(currIdx + 1) % prev.players.length]
+          : prev.players[0];
+
+      return {
+        ...prev,
+        quiz: {
+          ...prev.quiz,
+          quizMasterId: nextMaster?.id ?? currentMaster,
+          phase: 'setup',
+          currentIndex: 0,
+          answers: {},
+          streaks: {},
+          roundPoints: {},
+          totalGamePoints: {},
+          correctCounts: {},
+          passPlayTurnIndex: 0,
+          passPlayReady: false,
+          scoreCommitted: false,
+        },
+      };
+    });
+  };
+
   // ==================== PHASE 1: QUIZ SETUP STUDIO ====================
   if (quiz.phase === 'setup') {
+    // Online / Multi-device Answerer Waiting Screen (keeps questions & answers secret!)
+    if (isLocalWaitingForSetup) {
+      return (
+        <main className="max-w-xl mx-auto px-4 py-10 pb-20 space-y-6">
+          <button
+            type="button"
+            onClick={onExitToHub}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            Back to Game Hub
+          </button>
+
+          <section className={`rounded-3xl p-7 sm:p-8 text-center space-y-6 ${theme.surface}`}>
+            <div className="text-5xl">{quizMaster?.avatar ?? '🦊'}</div>
+            <div className="space-y-2">
+              <p className={`text-xs font-semibold ${theme.accentText}`}>
+                Custom Quiz Show · Your Turn to Answer
+              </p>
+              <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight">
+                {quizMaster?.name ?? 'Host'} is setting the questions
+              </h1>
+              <p className="text-sm text-stone-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
+                Questions and answers stay hidden while {quizMaster?.name ?? 'the host'} prepares your quiz. As soon as they launch it, you’ll answer to earn points and compatibility!
+              </p>
+            </div>
+
+            <div className={`rounded-2xl p-4 flex items-center justify-center gap-4 text-xs font-semibold text-stone-600 dark:text-slate-300 ${theme.surfaceSubtle}`}>
+              <span className="truncate max-w-[180px] text-stone-900 dark:text-white">
+                {quiz.title || 'Custom Quiz'}
+              </span>
+              <span className="text-stone-400">·</span>
+              <span className="font-mono tabular-nums">{validQuestions.length} ready</span>
+              <span className="text-stone-400">·</span>
+              <span className="font-mono tabular-nums">{quiz.timerSeconds}s timer</span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => setQuizMaster(localPlayerId)}
+                className={`min-h-[44px] px-5 rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer ${theme.secondaryBtn}`}
+              >
+                <ArrowLeftRight className="w-4 h-4" />
+                <span>Switch Roles — I’ll Set Questions</span>
+              </button>
+            </div>
+          </section>
+        </main>
+      );
+    }
+
+    const answererNames = answerers.map((p) => `${p.avatar} ${p.name}`).join(', ');
+
     return (
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-20 space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -408,7 +541,9 @@ export function CustomQuizGame({
               Quiz Setup Studio
             </h1>
             <p className="text-sm text-stone-600 dark:text-slate-300 mt-0.5">
-              Customize questions, set your timer, or generate a starter pack with Gemini AI before launching.
+              {hasSeparateQuizMaster
+                ? `${quizMaster?.name ?? 'You'} set the questions & right answers — ${answerers.map((p) => p.name).join(', ')} will answer for score & compatibility.`
+                : 'Customize questions, set your timer, or generate a starter pack with Gemini AI before launching.'}
             </p>
           </div>
 
@@ -422,6 +557,45 @@ export function CustomQuizGame({
             <span>Launch Live Quiz ({validQuestions.length})</span>
           </button>
         </div>
+
+        {/* Role Selector Bar: Pick who sets questions vs who answers */}
+        {room.players.length > 1 && (
+          <div className={`rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 ${theme.surface}`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-stone-700 dark:text-slate-200 mr-1">
+                Question Setter:
+              </span>
+              {room.players.map((p) => {
+                const selected = p.id === resolvedMasterId;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setQuizMaster(p.id)}
+                    aria-pressed={selected}
+                    className={`min-h-[36px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer ${
+                      selected
+                        ? theme.primaryBtn
+                        : 'bg-stone-100 dark:bg-slate-800/80 text-stone-700 dark:text-slate-300 hover:bg-stone-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <span>{p.avatar}</span>
+                    <span>{p.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-xs text-stone-500 dark:text-slate-400">
+              <span className="font-semibold text-stone-700 dark:text-slate-200">Answering:</span>{' '}
+              {answererNames}
+              {isPassPlay && (
+                <span className="ml-2 text-stone-400 dark:text-slate-500">
+                  · Keep screen hidden until launch
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Studio Top Controls: Title + Timer + Gemini AI Generator */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -617,7 +791,7 @@ export function CustomQuizGame({
 
   // ==================== PHASE 2: LIVE GAMEPLAY ====================
   if (quiz.phase === 'playing' && currentQuestion) {
-    // Pass & Play Privacy Screen before each player answers
+    // Pass & Play Privacy Screen before each answering player answers
     if (isPassPlay && !quiz.passPlayReady && activePassPlayer) {
       return (
         <main className="max-w-xl mx-auto px-4 py-12">
@@ -631,7 +805,9 @@ export function CustomQuizGame({
                 Pass to {activePassPlayer.name}
               </h1>
               <p className="text-sm text-stone-600 dark:text-slate-300">
-                Make sure no one else is peeking—your {quiz.timerSeconds}s timer begins as soon as you tap ready.
+                {hasSeparateQuizMaster && quizMaster
+                  ? `${quizMaster.avatar} ${quizMaster.name} set this quiz for you—your ${quiz.timerSeconds}s timer begins as soon as you tap ready.`
+                  : `Make sure no one else is peeking—your ${quiz.timerSeconds}s timer begins as soon as you tap ready.`}
               </p>
             </div>
             <button
@@ -659,7 +835,119 @@ export function CustomQuizGame({
 
     const myAnswer = quiz.answers[actingPlayerId];
     const progressPct = Math.max(0, Math.min(100, (secondsLeft / quiz.timerSeconds) * 100));
-    const answeredPlayersCount = room.players.filter((p) => quiz.answers[p.id] !== undefined).length;
+    const answeredPlayersCount = answerers.filter((p) => quiz.answers[p.id] !== undefined).length;
+
+    // Online / Multi-Device Question Setter Live Watch View (does NOT answer their own questions)
+    if (isLocalQuizMaster) {
+      return (
+        <main className="max-w-3xl mx-auto px-4 sm:px-6 py-6 pb-16 space-y-6">
+          {/* Progress Header */}
+          <div className="flex items-center justify-between gap-4">
+            <div className="text-sm font-semibold text-stone-600 dark:text-slate-300">
+              <span>{quiz.title}</span>
+              <span className="mx-2 text-stone-400">·</span>
+              <span className="font-mono tabular-nums">
+                Q{quiz.currentIndex + 1}/{quiz.questions.length}
+              </span>
+            </div>
+            <span
+              className={`font-mono text-lg font-bold tabular-nums ${
+                secondsLeft <= 5 ? 'text-rose-600 dark:text-rose-400' : theme.accentText
+              }`}
+            >
+              {Math.ceil(secondsLeft)}s
+            </span>
+          </div>
+
+          {/* Countdown Progress Bar */}
+          <div className="h-2.5 rounded-full bg-stone-200 dark:bg-slate-800 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-150 ${
+                secondsLeft <= 5 ? 'bg-rose-500' : theme.progressFill
+              }`}
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
+          <section className={`rounded-3xl p-6 sm:p-8 space-y-6 ${theme.surface}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-stone-700 dark:text-slate-200">
+                <Eye className={`w-3.5 h-3.5 ${theme.accentText}`} />
+                You set this question — watching {answerers.map((p) => p.name).join(', ')} answer
+              </span>
+              <span className="tabular-nums font-semibold">
+                {answeredPlayersCount}/{answerers.length} locked in
+              </span>
+            </div>
+
+            <h2 className="font-display text-2xl sm:text-3xl font-bold leading-snug [text-wrap:balance]">
+              {currentQuestion.prompt}
+            </h2>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {currentQuestion.options.map((opt, idx) => {
+                const isCorrect = idx === currentQuestion.correctIndex;
+                return (
+                  <div
+                    key={idx}
+                    className={`min-h-[64px] p-4 rounded-2xl text-left flex items-center justify-between gap-3 border ${
+                      isCorrect
+                        ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-400 dark:border-emerald-700'
+                        : 'bg-stone-50/80 dark:bg-slate-900/50 border-stone-200 dark:border-slate-800 opacity-80'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-9 h-9 rounded-xl font-mono text-sm font-bold flex items-center justify-center shrink-0 ${
+                          isCorrect
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-white dark:bg-slate-800 text-stone-700 dark:text-slate-200 border border-stone-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {OPTION_LABELS[idx]}
+                      </span>
+                      <span className="text-sm sm:text-base font-semibold leading-snug">{opt}</span>
+                    </div>
+                    {isCorrect && (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-3 border-t border-stone-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {answerers.map((p) => {
+                  const locked = quiz.answers[p.id] !== undefined;
+                  return (
+                    <span
+                      key={p.id}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg font-semibold ${
+                        locked
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <span>{p.avatar}</span>
+                      <span>{p.name}</span>
+                      <span>· {locked ? 'Locked in' : 'Thinking...'}</span>
+                    </span>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={revealQuestionRound}
+                className={`min-h-[40px] px-4 rounded-xl text-xs font-semibold cursor-pointer ${theme.secondaryBtn}`}
+              >
+                Reveal Now
+              </button>
+            </div>
+          </section>
+        </main>
+      );
+    }
 
     return (
       <main className="max-w-3xl mx-auto px-4 sm:px-6 py-6 pb-16 space-y-6">
@@ -701,13 +989,19 @@ export function CustomQuizGame({
 
         {/* Question Card */}
         <section className={`rounded-3xl p-6 sm:p-8 space-y-6 ${theme.surface}`}>
-          <div className="flex items-center justify-between text-xs text-stone-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500 dark:text-slate-400">
             <span>
-              Answering as {actingPlayer?.avatar} <strong className="text-stone-800 dark:text-white">{actingPlayer?.name}</strong>
+              Answering as {actingPlayer?.avatar}{' '}
+              <strong className="text-stone-800 dark:text-white">{actingPlayer?.name}</strong>
+              {hasSeparateQuizMaster && quizMaster && (
+                <span className="ml-2">
+                  · Quiz by {quizMaster.avatar} {quizMaster.name}
+                </span>
+              )}
             </span>
             {!isPassPlay && (
               <span className="tabular-nums">
-                {answeredPlayersCount}/{room.players.length} locked in
+                {answeredPlayersCount}/{answerers.length} locked in
               </span>
             )}
           </div>
@@ -750,7 +1044,7 @@ export function CustomQuizGame({
           {myAnswer !== undefined && !isPassPlay && (
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-stone-100 dark:border-slate-800">
               <p className="text-sm font-medium text-stone-600 dark:text-slate-300">
-                Answer locked in! Waiting for other players...
+                Answer locked in! {answeredPlayersCount < answerers.length ? 'Waiting for other players...' : 'Revealing answer...'}
               </p>
               <button
                 type="button"
@@ -792,7 +1086,7 @@ export function CustomQuizGame({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {currentQuestion.options.map((opt, idx) => {
               const isCorrect = idx === currentQuestion.correctIndex;
-              const voters = room.players.filter((p) => quiz.answers[p.id]?.choiceIndex === idx);
+              const voters = answerers.filter((p) => quiz.answers[p.id]?.choiceIndex === idx);
               return (
                 <div
                   key={idx}
@@ -825,11 +1119,18 @@ export function CustomQuizGame({
           </div>
 
           <div className="pt-4 border-t border-stone-100 dark:border-slate-800 space-y-2">
-            <h3 className="text-xs font-semibold text-stone-500 dark:text-slate-400">
-              Points Earned This Round
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-stone-500 dark:text-slate-400">
+                Points Earned This Round
+              </h3>
+              {hasSeparateQuizMaster && quizMaster && (
+                <span className="text-xs text-stone-500 dark:text-slate-400">
+                  Question by {quizMaster.avatar} {quizMaster.name}
+                </span>
+              )}
+            </div>
             <div className="divide-y divide-stone-100 dark:divide-slate-800">
-              {room.players.map((p) => {
+              {answerers.map((p) => {
                 const earned = quiz.roundPoints[p.id] || 0;
                 const streak = quiz.streaks[p.id] || 0;
                 return (
@@ -861,11 +1162,11 @@ export function CustomQuizGame({
   }
 
   // ==================== PHASE 4: FINAL RESULTS ====================
-  const sortedStandings = [...room.players].sort(
+  const sortedStandings = [...answerers].sort(
     (a, b) => (quiz.totalGamePoints[b.id] || 0) - (quiz.totalGamePoints[a.id] || 0)
   );
-  const totalPossible = quiz.questions.length * Math.max(1, room.players.length);
-  const totalRight = Object.values(quiz.correctCounts).reduce((a, b) => a + b, 0);
+  const totalPossible = quiz.questions.length * Math.max(1, answerers.length);
+  const totalRight = answerers.reduce((sum, p) => sum + (quiz.correctCounts[p.id] || 0), 0);
   const compatibilityPct = Math.round((totalRight / Math.max(1, totalPossible)) * 100);
 
   return (
@@ -879,13 +1180,14 @@ export function CustomQuizGame({
             <div className="space-y-1">
               <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
                 Quiz Complete · {quiz.title}
+                {hasSeparateQuizMaster && quizMaster ? ` · Set by ${quizMaster.name}` : ''}
               </p>
               <h1 className="font-display text-4xl sm:text-5xl font-extrabold font-mono tabular-nums">
                 {compatibilityPct}% Sync
               </h1>
               <p className="text-sm text-stone-600 dark:text-slate-300 max-w-md mx-auto">
                 {compatibilityPct >= 80
-                  ? 'Soulmate wavelength unlocked! You nailed these answers together.'
+                  ? `Soulmate wavelength unlocked! ${answerers[0]?.name ?? 'Your partner'} knows ${quizMaster?.name ?? 'you'} inside and out.`
                   : compatibilityPct >= 50
                   ? 'Solid chemistry with a few fun surprises along the way!'
                   : 'Plenty of new things to discover about each other tonight!'}
@@ -900,6 +1202,7 @@ export function CustomQuizGame({
             <div className="space-y-1">
               <p className="text-xs font-semibold text-indigo-600 dark:text-indigo-400">
                 Final Podium · {quiz.title}
+                {hasSeparateQuizMaster && quizMaster ? ` · Hosted by ${quizMaster.name}` : ''}
               </p>
               <h1 className="font-display text-3xl sm:text-4xl font-extrabold">
                 {sortedStandings[0]?.avatar} {sortedStandings[0]?.name} Wins!
@@ -937,7 +1240,7 @@ export function CustomQuizGame({
           </>
         )}
 
-        {/* Standings List */}
+        {/* Standings List (Answerers + Quiz Setter Credit) */}
         <div className="text-left pt-4 border-t border-stone-100 dark:border-slate-800 divide-y divide-stone-100 dark:divide-slate-800">
           {sortedStandings.map((p, idx) => (
             <div key={p.id} className="py-3 flex items-center justify-between">
@@ -958,14 +1261,38 @@ export function CustomQuizGame({
               </span>
             </div>
           ))}
+          {hasSeparateQuizMaster && quizMaster && (
+            <div className="py-3 flex items-center justify-between text-xs text-stone-500 dark:text-slate-400">
+              <div className="flex items-center gap-2.5">
+                <span className="text-lg">{quizMaster.avatar}</span>
+                <span>
+                  <strong className="text-stone-700 dark:text-slate-200">{quizMaster.name}</strong>{' '}
+                  set the questions for this round
+                </span>
+              </div>
+              <span className="font-semibold">Quiz Setter</span>
+            </div>
+          )}
         </div>
 
         {/* Actions */}
         <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+          {room.players.length > 1 && (
+            <button
+              type="button"
+              onClick={handleSwapRolesAndEdit}
+              className={`min-h-[46px] px-5 rounded-xl text-sm font-semibold flex items-center gap-2 cursor-pointer ${theme.primaryBtn}`}
+            >
+              <ArrowLeftRight className="w-4 h-4" />
+              <span>Swap Roles</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={launchQuiz}
-            className={`min-h-[46px] px-5 rounded-xl text-sm font-semibold flex items-center gap-2 cursor-pointer ${theme.primaryBtn}`}
+            className={`min-h-[46px] px-5 rounded-xl text-sm font-semibold flex items-center gap-2 cursor-pointer ${
+              room.players.length > 1 ? theme.secondaryBtn : theme.primaryBtn
+            }`}
           >
             <RotateCcw className="w-4 h-4" />
             <span>Play Again</span>

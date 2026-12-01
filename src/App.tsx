@@ -334,7 +334,13 @@ export default function App() {
 
     let didWin = false;
     if (room.mode === 'couples') {
-      const totalPossible = Math.max(1, room.quiz.questions.length * room.players.length);
+      const resolvedMasterId =
+        room.quiz.quizMasterId && room.players.some((p) => p.id === room.quiz.quizMasterId)
+          ? room.quiz.quizMasterId
+          : room.players.find((p) => p.isHost)?.id ?? room.players[0]?.id;
+      const otherPlayers = room.players.filter((p) => p.id !== resolvedMasterId);
+      const answererCount = otherPlayers.length > 0 ? otherPlayers.length : Math.max(1, room.players.length);
+      const totalPossible = Math.max(1, room.quiz.questions.length * answererCount);
       const totalRight = Object.values(room.quiz.correctCounts).reduce((a, b) => a + b, 0);
       didWin = totalRight / totalPossible >= 0.7;
     } else {
@@ -1447,6 +1453,7 @@ export default function App() {
         mode={activeMode}
         profile={userProfile}
         cloudSynced={profileCloudSynced}
+        globalMuted={muted}
         onSaveProfile={handleSaveProfile}
       />
     </div>

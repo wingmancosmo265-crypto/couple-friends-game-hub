@@ -16,11 +16,13 @@ import {
   Sparkles,
   Trophy,
   User as UserIcon,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { ACHIEVEMENTS, type AchievementDefinition } from '../data/achievements';
 import { AVATAR_OPTIONS } from '../data/prompts';
-import { sfx } from '../lib/sound';
+import { getSfxEnabled, setSfxEnabled, sfx } from '../lib/sound';
 import type { AchievementId, GroupMode, UserProfileData } from '../types';
 import { getModeTheme } from './ThemeHelpers';
 
@@ -30,6 +32,7 @@ interface ProfileModalProps {
   mode: GroupMode;
   profile: UserProfileData;
   cloudSynced: boolean;
+  globalMuted?: boolean;
   onSaveProfile: (updates: {
     displayName: string;
     avatar: string;
@@ -68,6 +71,7 @@ export function ProfileModal({
   mode,
   profile,
   cloudSynced,
+  globalMuted = false,
   onSaveProfile,
 }: ProfileModalProps) {
   const theme = getModeTheme(mode);
@@ -75,6 +79,7 @@ export function ProfileModal({
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [avatar, setAvatar] = useState(profile.avatar);
   const [favoriteMode, setFavoriteMode] = useState<GroupMode>(profile.favoriteMode);
+  const [sfxEnabled, setSfxEnabledState] = useState<boolean>(() => getSfxEnabled());
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -84,8 +89,18 @@ export function ProfileModal({
     setFavoriteMode(profile.favoriteMode);
     if (isOpen) {
       setActiveTab('achievements');
+      setSfxEnabledState(getSfxEnabled());
     }
   }, [profile, isOpen]);
+
+  const handleToggleSfx = () => {
+    const next = !sfxEnabled;
+    setSfxEnabledState(next);
+    setSfxEnabled(next);
+    if (next) {
+      sfx.click();
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -358,6 +373,58 @@ export function ProfileModal({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Dedicated Sound Effects Toggle (independent of global mute) */}
+            <div className="space-y-1.5">
+              <span className="block text-xs font-semibold text-stone-700 dark:text-slate-300">
+                Audio Feedback
+              </span>
+              <div
+                className={`rounded-2xl p-3.5 flex items-center justify-between gap-3 ${theme.surfaceSubtle}`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                      sfxEnabled
+                        ? `${theme.accentSoftBg} ${theme.accentText}`
+                        : 'bg-stone-200/70 dark:bg-slate-800 text-stone-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {sfxEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-stone-900 dark:text-white">
+                      Game Sound Effects
+                    </div>
+                    <p className="text-[11px] text-stone-500 dark:text-slate-400 leading-snug">
+                      {sfxEnabled
+                        ? 'Clicks, timers, flips & win chimes enabled'
+                        : 'Game audio effects paused independently'}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={sfxEnabled}
+                  aria-label="Toggle game sound effects"
+                  onClick={handleToggleSfx}
+                  className={`min-h-[36px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                    sfxEnabled
+                      ? theme.primaryBtn
+                      : 'bg-stone-200/80 dark:bg-slate-800 text-stone-600 dark:text-slate-300 hover:bg-stone-300/80 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span>{sfxEnabled ? 'On' : 'Off'}</span>
+                </button>
+              </div>
+              {globalMuted && (
+                <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                  Global mute is currently active (press M or tap the header speaker to unmute).
+                </p>
+              )}
             </div>
 
             <div className="pt-1">

@@ -2,16 +2,19 @@
 
 let audioCtx: AudioContext | null = null;
 let isMuted = false;
+let sfxEnabled = true;
 
 try {
-  const saved = localStorage.getItem('bondbox_muted');
-  if (saved === 'true') isMuted = true;
+  const savedMuted = localStorage.getItem('bondbox_muted');
+  if (savedMuted === 'true') isMuted = true;
+  const savedSfx = localStorage.getItem('bondbox_sfx_enabled');
+  if (savedSfx === 'false') sfxEnabled = false;
 } catch {
   // Ignore storage restrictions
 }
 
 function getContext(): AudioContext | null {
-  if (isMuted || typeof window === 'undefined') return null;
+  if (isMuted || !sfxEnabled || typeof window === 'undefined') return null;
   const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctx) return null;
   if (!audioCtx) {
@@ -31,6 +34,19 @@ export function setSoundMuted(muted: boolean): void {
   isMuted = muted;
   try {
     localStorage.setItem('bondbox_muted', String(muted));
+  } catch {
+    // Ignore
+  }
+}
+
+export function getSfxEnabled(): boolean {
+  return sfxEnabled;
+}
+
+export function setSfxEnabled(enabled: boolean): void {
+  sfxEnabled = enabled;
+  try {
+    localStorage.setItem('bondbox_sfx_enabled', String(enabled));
   } catch {
     // Ignore
   }

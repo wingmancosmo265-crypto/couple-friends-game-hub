@@ -38,6 +38,7 @@ export interface QuizAnswer {
 
 export interface QuizState {
   phase: 'setup' | 'playing' | 'reveal' | 'results';
+  quizMasterId?: string;
   title: string;
   timerSeconds: 10 | 20 | 30;
   questions: QuizQuestion[];
