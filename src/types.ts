@@ -172,14 +172,6 @@ export interface UserProfileData extends AchievementStats {
   unlockedAchievements: AchievementId[];
 }
 
-export interface AuthUserSummary {
-  uid: string;
-  displayName: string;
-  email: string;
-  photoURL: string;
-  emailVerified: boolean;
-}
-
 export interface RoomState {
   roomCode: string;
   mode: GroupMode;

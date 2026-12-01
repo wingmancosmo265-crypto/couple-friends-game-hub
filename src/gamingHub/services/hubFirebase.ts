@@ -22,7 +22,7 @@ import type {
 } from '../types';
 
 const ROOM_CODE_REGEX = /^[A-Z0-9]{4,8}$/;
-const PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{20,64}$/;
+const PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{24,64}$/;
 const HUB_HISTORY_CACHE_KEY = 'bondbox_hub_history_v1';
 
 function clampStr(val: string, maxLen: number, fallback: string): string {
